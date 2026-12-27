@@ -19,16 +19,17 @@
   <a href="#模型"><img alt="Qwen" src="https://img.shields.io/badge/Qwen4-local-615CED?style=flat-square&logo=qwen&logoColor=white"></a>
 </p>
 
-<p align="center"><a href="#-动态">动态</a> · <a href="#快速开始">快速开始</a> · <a href="#应用场景">应用场景</a> · <a href="#模型">模型</a> · <a href="#选项">选项</a></p>
+<p align="center"><a href="#-动态">动态</a> · <a href="#快速开始">快速开始</a> · <a href="#榜单">榜单</a> · <a href="#应用场景">应用场景</a> · <a href="#模型">模型</a> · <a href="#选项">选项</a></p>
 
 <p align="center">
   <img alt="Kalino：一套内核，任意桌面，任意模型" src="poster_zh.svg" width="100%">
 </p>
 
-[Kalino](https://heykalino.com/zh-cn/docs/) 是开源版 Skydive，用语音操作电脑的桌面智能体。你说要做什么，它就在你眼前点击、打字、打开程序。每次响应 1.5 秒，全双工实时交互，也可以本地部署、保护隐私。
+[Kalino](https://heykalino.com/zh-cn/docs/) 是开源版 Skydive，用语音操作电脑的桌面智能体。你说要做什么，它就在你眼前点击、打字、打开程序。它在 [SkyBench](#榜单) 榜单上排 Skydive 开源平替第一。每次响应 1.5 秒，全双工实时交互，也可以本地部署、保护隐私。
 
 ## 🔥 动态
 
+- 🏆 **2026-12-27** Kalino 在 [SkyBench](https://0xtigerclaw.github.io/skybench/) 的 macOS 和 Linux 榜单上都拿下 Skydive 开源平替第一！🎉
 - 🎉 **2026-12-25** 我们发布了 [Kalino 0.2.1](https://github.com/anycua/kalino/releases/tag/v0.2.1)，速度更快，操作更准，一次能连续执行更多步骤。
 - 🎬 **2026-12-25** 我们在 YouTube 上传了实测视频，👉 [看看实操表现](https://www.youtube.com/watch?v=A-lNqd_bwKo)。
 - 🎉 **2026-12-23** 我们发布了 [Kalino 0.2.0](https://github.com/anycua/kalino/releases/tag/v0.2.0)，核心用 Rust 重写，新增 Windows 支持。
@@ -77,6 +78,17 @@ kalino
 kalino login
 kalino logout
 ```
+
+## 榜单
+
+<p align="center">
+  <a href="https://0xtigerclaw.github.io/skybench/"><img alt="SkyBench 的 macOS 榜单：Kalino 0.2.1 搭配 Claude Opus 5.6 是开源第一，3 张表全对，用时 68 秒，每张 0.54 美元" src="skybench-mac.png" width="100%"></a>
+</p>
+
+<p align="center">
+  <a href="https://0xtigerclaw.github.io/skybench/"><img alt="SkyBench 的 Linux 榜单：Kalino 0.2.1 搭配 Claude Opus 5.6 排第一，5 张表全对，用时 47 秒，每张 0.35 美元" src="skybench-linux.png" width="100%"></a>
+</p>
+<p align="center"><em><a href="https://0xtigerclaw.github.io/skybench/">SkyBench</a> 榜单，2026 年 12 月 27 日。满分的按用时排序。</em></p>
 
 ## 应用场景
 
