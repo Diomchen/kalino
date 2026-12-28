@@ -3,7 +3,7 @@
 //! What the core holds to as well (the wire and its routes, the actions, the pictures and their squares, the languages
 //! file, the process a child lives as long as) is the wire crate's (crates/wire), taken in under the same names.
 
-pub use kalino_wire::{action, folder, frame, lang, parent, picture, route, wire};
+pub use kalino_wire::{action, folder, frame, lang, parent, picture, route, signal, wire};
 
 pub mod app_name;
 pub mod transcript;

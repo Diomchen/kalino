@@ -21,8 +21,8 @@ use kalino_base::protocol::Json;
 use kalino_models::api;
 use kalino_planner::brief::bytes_repr;
 use kalino_voice::gateway::{self, Ears};
+use kalino_wire::socket::Polled;
 use serde_json::{json, Value};
-use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
 use crate::clock::{Clock, Real};
@@ -212,7 +212,7 @@ pub fn clip_mic(paths: &[PathBuf], gap: f64, tail: f64) -> Box<dyn Iterator<Item
 
 // ---------------------------------------------------------------------------------------------- the gateway
 
-type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+type Socket = WebSocket<Polled>;         // its reads wait as Polled waits here: on Windows never by a read timeout
 
 /// What went wrong with the connection to a gateway, as Python's websockets raises it (one that went without a word
 /// is its ConnectionClosedError).
@@ -251,10 +251,8 @@ fn opened(url: &str, start: &Json) -> Result<(Socket, Value), String> {
         let why = ready["message"].as_str().map_or_else(|| format!("gateway answered {}", kalino_base::py::repr(&ready)), str::to_string);
         return Err(format!("{}: {why}", Exception::RuntimeError));
     }
-    if let MaybeTlsStream::Plain(s) = ws.get_ref() {
-        let _ = s.set_read_timeout(Some(POLL));
-        let _ = s.set_write_timeout(None);           // OPEN_WITHIN bounds the opening alone, not the audio's sends
-    }
+    ws.get_mut().set_wait(Some(POLL));
+    let _ = ws.get_ref().set_write_timeout(None);    // OPEN_WITHIN bounds the opening alone, not the audio's sends
     Ok((ws, ready))
 }
 
@@ -290,9 +288,9 @@ fn connect(url: &str) -> Result<Socket, String> {
         return Err(if timed { timed_out() } else { unreached() });
     };
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(within));
     let _ = stream.set_write_timeout(Some(within));
-    match tungstenite::client(request, MaybeTlsStream::Plain(stream)) {
+    let stream = Polled::new(stream, Some(within)).map_err(|e| link(e.into()))?;
+    match tungstenite::client(request, stream) {
         Ok((ws, _)) => Ok(ws),
         Err(HandshakeError::Interrupted(_)) => Err(timed_out()),
         Err(HandshakeError::Failure(tungstenite::Error::Io(e))) if late(&e) => Err(timed_out()),

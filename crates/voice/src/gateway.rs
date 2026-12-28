@@ -28,6 +28,7 @@ use crate::endpoint::{Endpointer, Judge, HOLD, THETA};
 use crate::listen::PAUSE;
 use crate::turns::{Over, Piece, Turns};
 use crate::words;
+use kalino_wire::socket::Polled;
 use serde_json::{json, Value};
 use std::io;
 use std::net::{TcpListener, TcpStream};
@@ -80,7 +81,7 @@ pub struct Ears {
     pub judges: Judges,
 }
 
-type Socket = WebSocket<TcpStream>;
+type Socket = WebSocket<Polled>;         // its reads wait as Polled waits here: on Windows never by a read timeout
 
 enum Got {
     Audio(Bytes),
@@ -358,8 +359,9 @@ fn session(ws: &mut Socket, ears: &Ears) -> Result<(), String> {
 /// One client, on a connection of its own, until it goes: what serve does with each connection, for a program that
 /// hears in its own process (kalino's runtime) and gives the gateway the one connection it opens itself.
 pub fn client(stream: TcpStream, ears: Arc<Ears>) {
+    let Ok(stream) = Polled::new(stream, None) else { return };
     let Ok(mut ws) = tungstenite::accept(stream) else { return };
-    let _ = ws.get_ref().set_read_timeout(Some(POLL));
+    ws.get_mut().set_wait(Some(POLL));
     if let Err(e) = session(&mut ws, &ears) {
         let _ = send(&mut ws, json!({"type": "error", "message": e}));
     }

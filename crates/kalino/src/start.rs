@@ -82,10 +82,27 @@ pub fn stop_running() -> Result<bool, String> {
     if !running() {
         return Ok(false);
     }
-    let core: u32 = fs::read_to_string(start_lock()).ok().and_then(|t| t.trim().parse().ok())
-        .ok_or_else(|| tr("The Kalino running does not say which process it is (an earlier version): quit it from its \
-                           menu", &[]))?;
-    stop_process(core).map_err(|e| tr("Kalino could not be stopped ({why})", &[("why", &e.to_string())]))?;
+    match agent_asked_to_quit() {
+        // on Windows: the agent asked to quit; a core that has not ended with it in QUIT_WAIT (one still starting, or
+        // one from before 0.2.3, whose agent takes no quit) is ended outright, found as the agent's parent
+        Some(agent) => {
+            let until = std::time::Instant::now() + QUIT_WAIT;
+            while running() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if running() {
+                if let Some(core) = core_of(agent) {
+                    stop_process(core).map_err(|e| tr("Kalino could not be stopped ({why})", &[("why", &e.to_string())]))?;
+                }
+            }
+        }
+        None => {
+            let core: u32 = fs::read_to_string(start_lock()).ok().and_then(|t| t.trim().parse().ok())
+                .ok_or_else(|| tr("The Kalino running does not say which process it is (an earlier version): quit it \
+                                   from its menu", &[]))?;
+            stop_process(core).map_err(|e| tr("Kalino could not be stopped ({why})", &[("why", &e.to_string())]))?;
+        }
+    }
     let until = std::time::Instant::now() + STOP_WAIT;
     while running() {
         if std::time::Instant::now() > until {
@@ -108,7 +125,66 @@ fn stop_process(core: u32) -> std::io::Result<()> {
     if status.success() { Ok(()) } else { Err(std::io::Error::other(format!("kill {signal} {pid}: {status}"))) }
 }
 
-/// The core `core` stopped, and what it started with it (its agent).
+/// Seconds a core is given to end with its agent once the agent is asked to quit (Windows), before it is ended outright.
+const QUIT_WAIT: Duration = Duration::from_secs(4);
+
+/// On Windows the agent of the Kalino running asked to quit, as its menu's Quit does (signal), which takes its icon out
+/// of the tray and ends the core with it: the agent's process id where one was asked (a core there holds its start lock
+/// so that nobody reads the process it names in it). None elsewhere.
+fn agent_asked_to_quit() -> Option<u32> {
+    if cfg!(windows) { kalino_wire::signal::ask(kalino_wire::signal::QUIT, None) } else { None }
+}
+
+/// The core that started the agent `agent`: the agent's parent, where that is a kalino.exe.
+#[cfg(windows)]
+fn core_of(agent: u32) -> Option<u32> {
+    #[repr(C)]
+    struct Entry {
+        size: u32,
+        usage: u32,
+        pid: u32,
+        heap: usize,
+        module: u32,
+        threads: u32,
+        parent: u32,
+        priority: i32,
+        flags: u32,
+        exe: [u16; 260],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
+        fn Process32FirstW(snapshot: isize, entry: *mut Entry) -> i32;
+        fn Process32NextW(snapshot: isize, entry: *mut Entry) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    const PROCESSES: u32 = 0x2;
+    let snapshot = unsafe { CreateToolhelp32Snapshot(PROCESSES, 0) };
+    if snapshot == -1 {
+        return None;
+    }
+    let mut all: Vec<(u32, u32, String)> = Vec::new();
+    let mut e: Entry = unsafe { std::mem::zeroed() };
+    e.size = std::mem::size_of::<Entry>() as u32;
+    let mut more = unsafe { Process32FirstW(snapshot, &mut e) } != 0;
+    while more {
+        let end = e.exe.iter().position(|&c| c == 0).unwrap_or(e.exe.len());
+        all.push((e.pid, e.parent, String::from_utf16_lossy(&e.exe[..end])));
+        more = unsafe { Process32NextW(snapshot, &mut e) } != 0;
+    }
+    unsafe { CloseHandle(snapshot) };
+    let parent = all.iter().find(|(pid, ..)| *pid == agent).map(|(_, parent, _)| *parent)?;
+    all.iter().find(|(pid, _, exe)| *pid == parent && exe.eq_ignore_ascii_case("kalino.exe")).map(|(pid, ..)| *pid)
+}
+
+/// None elsewhere: an agent there is not asked to quit (agent_asked_to_quit).
+#[cfg(not(windows))]
+fn core_of(_agent: u32) -> Option<u32> {
+    None
+}
+
+/// The core `core` stopped, and what it started with it (its agent), ended outright: an agent from before 0.2.3 takes
+/// no quit (agent_asked_to_quit).
 #[cfg(windows)]
 fn stop_process(core: u32) -> std::io::Result<()> {
     let status = std::process::Command::new("taskkill").args(["/PID", &core.to_string(), "/T", "/F"]).status()?;

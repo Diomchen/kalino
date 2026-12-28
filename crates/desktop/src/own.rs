@@ -17,6 +17,8 @@ use kalino_base::{lang, places};
 use kalino_voice::install;
 use kalino_wire::parent::{self, PARENT};
 use kalino_wire::route;
+#[cfg(not(unix))]
+use kalino_wire::signal;
 use kalino_wire::wire::{base64, Json};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -515,7 +517,8 @@ pub fn follow(vars: &HashMap<String, String>, every: Duration) -> Option<JoinHan
     parent::follow(vars.get(PARENT).map(String::as_str), every)
 }
 
-/// A child asked to end (SIGTERM; on Windows, ended), and ended outright when it has not within 5 s.
+/// The agent, a child, asked to end (SIGTERM; on Windows the QUIT of its tray window, which takes its icon away with it:
+/// signal), and ended outright when it has not within 5 s, or where it cannot be asked.
 pub fn stop(child: &mut Child) {
     if !matches!(child.try_wait(), Ok(None)) {
         return;
@@ -525,7 +528,9 @@ pub fn stop(child: &mut Child) {
         libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
     }
     #[cfg(not(unix))]
-    let _ = child.kill();
+    if signal::ask(signal::QUIT, Some(child.id())).is_none() {
+        let _ = child.kill();
+    }
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if !matches!(child.try_wait(), Ok(None)) {

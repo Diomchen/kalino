@@ -562,13 +562,7 @@ fn menu(hwnd: HWND) {
                 set(|s| s.panel = on);
             }
             n if n >= FIRST_ACT && n - FIRST_ACT < acts.len() => act(&agent, &acts[n - FIRST_ACT]),
-            6 => {
-                let data = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1,
-                                             ..Default::default() };
-                let _ = Shell_NotifyIconW(NIM_DELETE, &data);
-                crate::place::log("quit from the tray menu");
-                std::process::exit(0);
-            }
+            6 => quit(hwnd, "quit from the tray menu"),
             _ => {}
         }
     }
@@ -631,6 +625,17 @@ fn act(agent: &Agent, a: &Act) {
 }
 
 static TASKBAR_CREATED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The message kalino stop and the core that started the agent send its tray window to quit (signal).
+static QUIT_ASKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Kalino quit as its menu's Quit does: the tray icon taken away first, so that none is left behind.
+fn quit(hwnd: HWND, why: &str) -> ! {
+    let data = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1,
+                                 ..Default::default() };
+    let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
+    crate::place::log(why);
+    std::process::exit(0);
+}
 
 unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
@@ -663,6 +668,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
         }
         m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => tray(hwnd, true),
+        m if m != 0 && m == QUIT_ASKED.load(Ordering::Relaxed) => quit(hwnd, "quit as asked"),
         _ => return unsafe { DefWindowProcW(hwnd, msg, w, l) },
     }
     LRESULT(0)
@@ -795,6 +801,7 @@ pub fn run(agent: Arc<Agent>, keys: bool) -> ! {
         let _ = ShowWindow(overlay, SW_SHOWNOACTIVATE);
         SetTimer(Some(overlay), 1, 250, None);
         TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
+        QUIT_ASKED.store(RegisterWindowMessageW(&HSTRING::from(crate::signal::QUIT)), Ordering::Relaxed);
         let instance: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
         if keys {
             if SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), Some(instance), 0).is_ok() {

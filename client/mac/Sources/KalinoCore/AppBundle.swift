@@ -39,7 +39,7 @@ public enum AppBundle {
         return "\"NSMicrophoneUsageDescription\" = \"\(quoted)\";\n"
     }
 
-    /// The version a core says it is (kalino --version: "kalino 0.2.3"); nil for no answer.
+    /// The version a core says it is (kalino --version: "kalino 0.1.9"); nil for no answer.
     public static func version(said: String) -> String? {
         said.split(whereSeparator: \.isWhitespace).last.map(String.init).flatMap { v in
             v.first?.isNumber == true ? v : nil
