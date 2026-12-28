@@ -705,8 +705,8 @@ pub struct Action {
     pub yes: String,
 }
 
-/// How the executor answered an action. refused: the control under the pointer names an act this release does not
-/// do (see judge's safety).
+/// How the executor answered an action. refused: the control under the pointer names an act that waits for the
+/// user's yes (see judge's safety).
 pub const EXEC_STATUSES: &[&str] = &["done", "rejected", "failed", "refused"];
 
 /// An execution status, checked.

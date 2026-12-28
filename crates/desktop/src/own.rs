@@ -3,11 +3,13 @@
 //! the way. Nothing else asks which system this is; the rest takes this system's row (here()).
 //!
 //! The agent comes with the install: kalino-agent, built from client/mac/ on a Mac (inside Kalino.app there, the one
-//! copy: MAC_AGENT), client/win/ on Windows and client/linux/ on Linux (X11). It runs as a process of its own and listens on 127.0.0.1 only; every request carries
-//! the token in places::agent_token(), made once and readable by the user alone. On a Mac it works under the
-//! permissions the user grants the terminal (its /health names the missing ones). Processes started here live as long
-//! as this one: they stop when their Agent is stopped or dropped, or when this process dies (on Linux the kernel tells
-//! them, PR_SET_PDEATHSIG; elsewhere each watches for it, told which process by PARENT in its environment).
+//! copy: MAC_AGENT), client/win/ on Windows and client/linux/ on Linux (X11). It runs as a process of its own and
+//! listens on 127.0.0.1 only; every request carries the token in places::agent_token(), made once and readable by the
+//! user alone. On a Mac it works under the permissions the user grants what runs it: Kalino.app, which plain kalino
+//! opens, or the terminal a kalino started there runs in (its /health names the missing ones). Processes started here
+//! live as long as this one: they stop when their Agent is stopped or dropped, or when this process dies (on Linux the
+//! kernel tells them, PR_SET_PDEATHSIG; elsewhere each watches for it, told which process by PARENT in its
+//! environment).
 
 use crate::link::{Fault, Link};
 use kalino_base::lexicon::FOLDERS;

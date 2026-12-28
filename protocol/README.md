@@ -2,8 +2,7 @@
 
 The core runs a session. A window shows it and takes what the user does there: the Mac app's menu bar and conversation,
 the tray and window on Windows and Linux. They talk in JSON, and every message is defined once, in
-[schema.json](schema.json). [samples/](samples) has one or more files for each message; the tests check them against
-the schema and against the code that reads them.
+[schema.json](schema.json). [samples/](samples) has one or more files for each message.
 
 ## Where messages go
 

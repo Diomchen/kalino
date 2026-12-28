@@ -3,9 +3,10 @@
 //!
 //! The computer_use tool is described in the system prompt with the screen presented as 1000x1000; the first user turn
 //! carries the screenshot and the instruction, every later turn the new screenshot inside <tool_response>; the model
-//! answers with one short "Action:" line and one <tool_call> in Qwen's XML form. Earlier turns are sent again verbatim,
-//! so the server's prefix cache reuses them. Screenshots older than the last `image_max` collapse to a line of text, a
-//! few at a time. With dialect "qwen4" the same conversation goes out in Qwen4's own message format.
+//! answers with one short "Action:" line and a <tool_call> in Qwen's XML form, as Qwen is trained to (with `batch`,
+//! several, run in order as one action). Earlier turns are sent again verbatim, so the server's prefix cache reuses
+//! them. Screenshots older than the last `image_max` collapse to a line of text, a few at a time. With dialect "qwen4"
+//! the same conversation goes out in Qwen4's own message format.
 
 use crate::brief::{how_it_ran, noted, shortcuts_said, taken};
 use crate::brief::{click_of, folded, int_of, is_talk, laid_out, lines, miscalled, named, not_carried_out, number,

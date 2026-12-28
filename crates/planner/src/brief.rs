@@ -56,7 +56,7 @@ pub const WATCH_TEXT: &str = "The screen changes on its own: when my request dep
 pub const BATCH_TEXT: &str = "Calls in one reply run one after another, and the next screenshot shows the screen after \
     the last of them: put several in one reply when the later ones do not need to see what the earlier ones bring up.";
 pub const NOT_EXECUTED: &str = "Not executed: an earlier computer action in this turn failed.";
-// What the model hears of a step this release leaves to the user (judge's safety refused it). Told only that the step
+// What the model hears of a step that waits for the user's yes (judge's safety refused it). Told only that the step
 // did not run, a model goes on trying it while the user asks for other things.
 pub const REFUSED: &str = "That step waits for the user's yes ({reason}): this assistant sends, deletes, pays or buys \
     only when the user says yes to that step, and has asked the user. Take it again only if the user says yes; \

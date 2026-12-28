@@ -23,7 +23,7 @@ unicode_categories = "0.1"
 # the wheel's ONNX Runtime unpacked (onnx::unpack): xz, after the filter for its machine's code, checked by CRC-64 or none
 xz4rust = { version = "=0.2.3", default-features = false, features = ["std", "bcj", "crc64"] }
 
-# What the tokenizer and the word functions were written with: the tests hold them to these.
+# What the tokenizer and the word functions were written with.
 [dev-dependencies]
 regex = "1"
 regex-syntax = "0.8"

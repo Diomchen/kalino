@@ -4,7 +4,7 @@
 //!
 //! It does what the tokenizers crate's BPE model, Split and ByteLevel pre-tokenizers and ByteLevel decoder do with
 //! these settings, written out for the one split pattern the recognizer has (SPLIT): that crate brought a regex engine
-//! of about a megabyte for it. The tests hold the two to each other, piece for piece and id for id.
+//! of about a megabyte for it.
 
 use crate::classes::{has, LETTERS, NUMBERS, SPACES};
 use serde_json::Value;

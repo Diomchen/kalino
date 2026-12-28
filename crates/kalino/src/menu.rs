@@ -1,13 +1,13 @@
-//! The menu on the agent's side (the Mac's menu bar, the tray on Windows), as the core sees it: the providers and their
-//! settings (providers) put into it, what the user picks and types there read from its inbox and kept as kalino login
-//! keeps it, the ChatGPT sign-in done through it, and the run handed a new planner when another model is picked, there
-//! or by kalino login in another terminal. A secret never goes back to the menu: it shows only whether one is set. The
-//! menu updates Kalino too, as kalino update does (update): picked, a newer version is put in place and the session
-//! starts again with it. The agent's window, whose events come by the same inbox, has the run take what the user types
-//! there as a line typed in its terminal ("say"), and begins a new conversation ("new"). Kalino's other settings
-//! (config) go to the window and the agent as they stand (the config message) and are set there ("configure"), or by
-//! kalino config in another terminal, which the menu follows: the run thinks as deep and as fast as they say from its
-//! next request on.
+//! The menu on the agent's side (the Mac's menu bar, the tray on Windows and Linux, the settings in the agent's
+//! window), as the core sees it: the providers and their settings (providers) put into it, what the user picks and
+//! types there read from its inbox and kept as kalino login keeps it, the ChatGPT sign-in done through it, and the run
+//! handed a new planner when another model is picked, there or by kalino login in another terminal. A secret never goes
+//! back to the menu: it shows only whether one is set. The menu updates Kalino too, as kalino update does (update):
+//! picked, a newer version is put in place and the session starts again with it. The agent's window, whose events come
+//! by the same inbox, has the run take what the user types there as a line typed in its terminal ("say"), and begins a
+//! new conversation ("new"). Kalino's other settings (config) go to the window and the agent as they stand (the config
+//! message) and are set there ("configure"), or by kalino config in another terminal, which the menu follows: the run
+//! thinks as deep and as fast as they say from its next request on.
 
 use crate::choose::{self, plan_models};
 use crate::update::{self, Updated};

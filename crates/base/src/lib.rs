@@ -5,8 +5,6 @@
 //! what users say to stop or go on and the lines the core shows (lexicon), and screenshots compared, cut, resized and
 //! written (frames). The action table, the agent's wire format and its pictures are the wire crate's (crates/wire),
 //! used from there.
-//!
-//! The modules, each using only those above it.
 
 pub mod json;
 pub mod py;

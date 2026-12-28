@@ -34,7 +34,7 @@ pub fn library_name() -> String {
 
 /// The library as kalino's wheel carries it: xz-compressed, under its name and PACKED; beside it, under its name and
 /// SUMMED, the SHA-256 of the library itself, a line as sha256sum writes it. The packaging makes the wheel with these
-/// two names (its own PACKED and SUMMED, which a test holds to these).
+/// two names (its own PACKED and SUMMED).
 pub const PACKED: &str = ".xz";
 pub const SUMMED: &str = ".sha256";
 

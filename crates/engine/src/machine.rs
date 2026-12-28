@@ -1,18 +1,17 @@
-//! The task state machine: speech and screen in, one checked action at a time out. It gives the same effects for the
-//! same events, byte for byte (recorded sessions say what it gives).
+//! The task state machine: speech and screen in, checked actions out. With commit partial it plans from the words as
+//! they are spoken, and acts before they end: with early probe a step cheap to undo (commit_bar), with early model the
+//! step the model chooses. Its actions go to the desktop one at a time, since a desktop has one pointer and one
+//! keyboard focus, which two actions at once would each move. It gives the same effects for the same events, byte for
+//! byte (recorded sessions say what it gives).
 //!
 //! Pure: it never reads a clock, never does I/O, never starts a thread. The runtime feeds it events and carries out
 //! the effects it returns, so offline replay and the live desktop client drive exactly the same object.
 //!
-//! What it guarantees (each one has test cases behind it):
-//!   * At most one operation is in flight: an observation, a plan or an action; with a reply streamed (Streamed), at
-//!     most one plan and one action, the actions of a plan running in its order, one at a time.
+//! What it guarantees:
 //!   * New speech, pause, resume and cancel each bump the intent version, and the executor gate refuses actions
 //!     stamped with any other version.
 //!   * A model reply is used only if it answers the plan in flight, for the current version, made from an observation
 //!     no focus change has outdated.
-//!   * Nothing is done while the user is still speaking: partial speech may only stop the task. With lull, a plan is
-//!     asked for as soon as they fall silent, and its reply stands once the final has the words it read.
 //!   * A stop phrase heard pauses at once, whatever is under way, and nothing is sent after it until the user goes on:
 //!     the rest of the utterance it is in starts nothing before its final, which keeps the pause unless words after the
 //!     stop ask for something.
@@ -93,8 +92,8 @@ pub struct CoreConfig {
     /// commit = final: a new utterance's first words void the last one's work, and nothing is planned until its final
     #[serde(default)]
     pub barge_in: bool,
-    /// How sure a probe must be before a step planned from unfinished speech runs. Kinds not listed (typing, clicks,
-    /// set_value) never run early.
+    /// How sure a probe must be before a step planned from unfinished speech runs, by how costly the step is to undo.
+    /// Kinds not listed (typing, clicks, set_value) cost more to undo, and wait for the final.
     #[serde(default = "defaults::commit_bar")]
     pub commit_bar: Vec<(String, Num)>,
     #[serde(default = "defaults::probe_timeout")]
@@ -119,7 +118,7 @@ pub struct CoreConfig {
     /// A finished request leaves the core listening: the next utterance or typed line is a new request.
     #[serde(default)]
     pub session: bool,
-    /// The runtime reads the controls under each click and refuses one named for an act this release does not do
+    /// The runtime reads the controls under each click and refuses one named for an act that waits for the user's yes
     /// (judge's safety): the model's words for a click or press then decide nothing. Without it they do.
     #[serde(default)]
     pub reads_controls: bool,
@@ -1177,8 +1176,8 @@ impl Core {
         out
     }
 
-    /// A step the model chose that this release leaves to the user (judge's safety): the history records it as
-    /// refused, so the model hears why and goes on with what the user asks next.
+    /// A step the model chose that waits for the user's yes (judge's safety): the history records it as refused, so the
+    /// model hears why and goes on with what the user asks next.
     fn refuse_step(&mut self, t: Num, step: Step, version: i64, el: Option<Element>, why: &str) -> Vec<Effect> {
         let a = self.action(t, &step, version, el.as_ref());
         let window = a.window.clone();
@@ -2067,7 +2066,7 @@ impl Core {
     }
 
     /// The stream's next action, checked as decide checks a step: a control it names that is not there ends the batch;
-    /// one this release leaves to the user ends it too, and is put to them; else it goes (commit). The first one to go,
+    /// one that waits for the user's yes ends it too, and is put to them; else it goes (commit). The first one to go,
     /// or to be put to the user, makes the reply one the core acts on (Accepted).
     fn send_next(&mut self, t: Num) -> Vec<Effect> {
         let s = self.stream.as_mut().expect("a stream");

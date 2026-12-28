@@ -4,8 +4,6 @@
 //! and the squares of it that changed (frame), written as JPEG or PNG (picture), Kalino's folder on the computer
 //! (folder), the languages file and the user's language (lang), and the process a child of Kalino's lives as long as
 //! (parent). The agents are made of crates/agent besides; the core uses this crate alone of the two.
-//!
-//! The modules, each using only those above it.
 
 pub mod wire;
 pub mod route;

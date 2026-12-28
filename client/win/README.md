@@ -1,4 +1,4 @@
-# kalino-agent for Windows (preview)
+# kalino-agent for Windows
 
 The part of Kalino that sees a Windows screen and works its mouse and keys, with an icon in the tray. The installer
 puts it beside `kalino`, which starts it; Kalino then runs in the terminal.

@@ -60,7 +60,8 @@ pub fn everywhere() -> Parser {
 /// Options::fields, which are Python's).
 pub const OWN: [&str; 3] = ["--stream-acts", "--blind", "--act-most"];
 
-/// kalino start's own, which turn off what OWN's first two turn on: kalino start has them on (start_session).
+/// kalino start's own, which turn off what OWN's first two turn on where kalino start has them on (start_session:
+/// --blind is on, --stream-acts off unless given).
 pub const START_OFF: [&str; 2] = ["--no-stream-acts", "--no-blind"];
 
 /// An agent running already, and the file of its token: kalino live's the VM's resident agent; kalino start's this
@@ -218,7 +219,8 @@ fn live_switches(lp: &mut Parser, kinds: &str, data: &std::path::Path) {
         .help("before the model's word that the task is done goes to the user, a second look at the screen against \
                the user's words; when it finds something against them the model goes on, at most this many times, \
                and after that the request ends saying what was found (0: no second look)");
-    // Switches named neither in the usage nor the help (SUPPRESS), which kalino start has on (start_session):
+    // Switches named neither in the usage nor the help (SUPPRESS); kalino start has --blind on and --stream-acts off
+    // unless given (start_session):
     // --stream-acts reads the model's reply as it is written and runs each of its actions as soon as it is read whole,
     // one at a time and in order (the chat APIs and servers; by default the reply is read whole first). --blind, within
     // one reply's actions, goes on without waiting for the screen to come to rest before a key, a text typed or a click

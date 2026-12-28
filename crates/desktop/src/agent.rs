@@ -52,8 +52,9 @@ const ON_THE_STREAM: Duration = Duration::from_secs(10);
 const STREAM_QUIET: Duration = Duration::from_secs(30);
 /// The subtitle shows at most the last this many characters of what was heard.
 pub const SUBTITLE_CHARS: usize = 40;
-/// The route each method asks the agent on, for the methods not every agent serves (the Windows agent reads no
-/// controls): one the agent's /health does not list is not offered (serves).
+/// The route each method asks the agent on, for the methods not every agent serves (the Windows agent reads the
+/// controls at a point and near it, and gives no list of the front window's: GET /elements): one the agent's /health
+/// does not list is not offered (serves).
 pub const ROUTES: &[(&str, &str)] = &[("elements_at", route::ELEMENT), ("near", route::NEAR),
     ("user_hand", route::USER), ("user_escapes", route::ESC), ("listen", route::LISTEN), ("hears", route::HEARS),
     ("inbox", route::INBOX), ("sign_in", route::SIGN_IN), ("providers", route::SHOW), ("show", route::SHOW),

@@ -1,4 +1,4 @@
-//! The Kalino core's engine, each module using only those above it: what
+//! The Kalino core's engine: what
 //! Python's unicodedata says of a character (chars), the run in the terminal (terminal), the state machine (machine),
 //! the sessions Python's core was recorded in, replayed through this one (recorded), the time a run goes by and the
 //! threads it runs on (clock; in the tests, a clock on which they take turns: sim), the runtime that drives the core on

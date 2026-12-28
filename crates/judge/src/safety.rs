@@ -1,7 +1,8 @@
 //! Checks on a proposed step before anything is shown or sent.
 //!
-//! The first release sends, deletes or pays only as a step the user was asked about and answered, the model then
-//! taking that very step (see same_act, same_step). For presses and clicks the check reads the control's own label
+//! Sending, deleting and paying cannot be taken back, so Kalino does them only as a step the user was asked about and
+//! said yes to, the model then taking that very step (see same_act, same_step); --dangerously-skip-approvals leaves
+//! some or all of them out (ACT_KINDS). For presses and clicks the check reads the control's own label
 //! and value; the model's label for the step counts only where nothing reads the control it acts on. Selecting or
 //! opening a file is never blocked for what the file is called.
 //!
@@ -254,8 +255,8 @@ pub fn for_deleting_alone(click: &Step, el: &Element, asks: &[&str]) -> bool {
     asks.contains(&"delete") && !refuse(click, Some(el), true, asks).is_empty() && refuse(click, Some(el), true, &others).is_empty()
 }
 
-/// Why this step may not run in this release, or "" if it may. Steps run together are refused if any is, each act
-/// named once. `words`:
+/// Why this step waits for the user's yes (the acts it names), or "" if it may run at once. Steps run together are
+/// refused if any is, each act named once. `words`:
 /// whether the model's own words for the step count (its label, the name it gives what it clicks), as they must where
 /// nothing reads the control under a click. Where the desktop reads it, the control decides: a click that selects a
 /// chart to delete it next ("Let me first delete the old chart by clicking on it") deletes nothing, and the button or

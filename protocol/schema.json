@@ -396,7 +396,7 @@
    }
   },
   "config": {
-   "description": "Kalino's settings as the core keeps them (config.json, which only the core writes), each as it is now: the window shows them and changes them with configure, and the app that holds it applies its own two, listen_key and always_listen, and the language, from this message alone.",
+   "description": "Kalino's settings as the core keeps them (settings.json, which only the core writes), each as it is now: the window shows them and changes them with configure, and the app that holds it applies its own two, listen_key and always_listen, and the language, from this message alone.",
    "type": "object",
    "required": [
     "config"
@@ -416,7 +416,7 @@
    }
   },
   "setting": {
-   "description": "The name of one of Kalino's settings (config.json).",
+   "description": "The name of one of Kalino's settings (settings.json).",
    "enum": [
     "lang",
     "records",
@@ -1005,7 +1005,7 @@
    }
   },
   "configure": {
-   "description": "Set one of Kalino's settings to this value, or put it back to its default (reset): the core checks it, keeps it in config.json and sends the settings again (config), with a note on the item when the value was not taken.",
+   "description": "Set one of Kalino's settings to this value, or put it back to its default (reset): the core checks it, keeps it in settings.json and sends the settings again (config), with a note on the item when the value was not taken.",
    "type": "object",
    "required": [
     "kind",

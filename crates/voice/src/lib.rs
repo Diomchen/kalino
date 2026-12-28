@@ -2,7 +2,7 @@
 //! (Apache-2.0) as sherpa-onnx exports it, and the turns of an open microphone, heard with Silero VAD and Smart Turn,
 //! all run through ONNX Runtime, behind a gateway that speaks QVoice's protocol.
 //!
-//! The modules, each using only those above it: the log-mel features (mel), the model files and their checks
+//! The modules: the log-mel features (mel), the model files and their checks
 //! (models), the Unicode classes the tokenizer cuts text by (classes), Qwen's tokenizer (bpe), the hotwords of a context (words), the open microphone's rule for the end of a
 //! turn (endpoint), the microphone cut into turns by it (turns), where an install keeps what goes with the program
 //! (install), ONNX Runtime's library and its sessions (onnx), the listener that

@@ -106,7 +106,9 @@ pub fn live_core() -> CoreConfig {
                  max_strikes: 3, ..CoreConfig::default() }
 }
 
-/// Spoken requests: thought about as soon as the user falls silent, acted on once they have finished.
+/// Spoken requests, planned from as they are spoken (commit partial). As made here (early lull) a plan is asked as soon
+/// as the user falls silent and acts once they have finished; kalino live and kalino start set early from their
+/// options, probe unless told: a step cheap to undo runs before the user has finished speaking.
 pub fn live_voice_core() -> CoreConfig {
     CoreConfig { commit: "partial".into(), early: "lull".into(), keep_long: 4.0.into(), with_it: 30.0.into(), ..live_core() }
 }
