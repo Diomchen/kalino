@@ -4,22 +4,22 @@ import KalinoCore
 
 /// The agent in the menu bar, at the top right, the way QVoice sits there: an icon, as wide as Kalino's mark and never
 /// wider (the mark in the bar's own colour: looking about while the user is heard and hopping as the user speaks
-/// (Mascot), grey with no core connected), and a menu: the key to press, how things stand, start and stop listening,
-/// listen all the time, stop what is under way, show or hide the conversation panel (its own shortcut too), change the
-/// key, quit. What it shows is the agent's MenuState. It starts hearing the user all the time (on a small screen the
-/// icon may be hidden behind the notch, with no menu to turn listening on from), until the user taps the trigger key
-/// (TriggerKey); then a tap starts hearing the user and a tap stops it, the core stopping it a few seconds after a
-/// finished sentence, and tapped twice quickly the user is heard all the time again. Esc stops what is under way and
-/// the listening. While the user is not heard the microphone reaches the core as silence (Agent.ear).
+/// (Mascot), grey with no core connected), and a menu: the window's settings, how things stand and the key to press,
+/// start and stop listening, listen all the time, stop what is under way, show or hide the conversation (its own
+/// shortcut too), change the key, update Kalino, quit. What it shows is the agent's MenuState; the models and the rest
+/// of the settings are the window's (WebPanel), which the menu opens. It starts hearing the user all the time (on a
+/// small screen the icon may be hidden behind the notch, with no menu to turn listening on from), until the user taps
+/// the trigger key (TriggerKey); then a tap starts hearing the user and a tap stops it, the core stopping it a few
+/// seconds after a finished sentence, and tapped twice quickly the user is heard all the time again. Esc stops what is
+/// under way and the listening. While the user is not heard the microphone reaches the core as silence (Agent.ear).
 final class MenuBar: NSObject, NSMenuDelegate {
     static let triggerKey = "triggerKeys"
     private let agent: Agent
     private let overlay: Overlay
-    private let chat: ChatPanel
+    private let chat: WebPanel?                  // the window, when its page is there
     private var item: NSStatusItem?
     private let menu = NSMenu()
     private(set) var trigger: Trigger!
-    private lazy var models = ModelMenu(inbox: agent.inbox)
     private var keysWatched = true               // Input Monitoring allowed: the trigger key and Esc are seen
     private var pulse: Timer?                    // while the user is heard: when the mark is looked at next
     private let mascot = Mascot()
@@ -30,44 +30,50 @@ final class MenuBar: NSObject, NSMenuDelegate {
         didSet { move() }
     }
 
-    init(agent: Agent, overlay: Overlay, chat: ChatPanel) {
+    init(agent: Agent, overlay: Overlay, chat: WebPanel?) {
         self.agent = agent
         self.overlay = overlay
         self.chat = chat
     }
 
-    private var keys: [Int] {
-        UserDefaults.standard.array(forKey: MenuBar.triggerKey) as? [Int] ?? [TriggerKey.rightCommand]
-    }
+    /// The keys that start and stop the listening, as the core's settings say (right Command until they do).
+    private var keys = [TriggerKey.rightCommand]
 
-    private var keyNames: String {
+    /// The keys that start and stop the listening, as the user's language names them.
+    var keyNames: String {
         keys.map { TriggerKey.name($0) }.joined(separator: Lang.tr(" or "))
     }
 
+    var keysChanged: (() -> Void)?               // the keys are others now
+    var languageChanged: (() -> Void)?           // the core speaks another language now
+    var beforeQuit: (() -> Void)?                // what is done before the app quits (the app's core stopped)
+
     private var hint: String {
-        !keysWatched ? noKeys
-            : agent.ear.always ? Lang.tr("Listening all the time; tap {keys} to stop listening", ["keys": keyNames])
-            : Lang.tr("Tap {keys} to start speaking and again to stop, twice quickly to be heard all the time",
-                      ["keys": keyNames])
+        MenuBar.hint(keysWatched: keysWatched, always: agent.ear.always, keys: keyNames)
     }
 
-    private var noKeys: String {
-        Lang.tr("The shortcut does not work: allow kalino-agent in System Settings → Privacy & Security → "
-                + "Input Monitoring, then restart it. Meanwhile click Start listening in the menu")
+    /// What the menu says of the keys that start and stop the listening, named `keys`: which they are, or, while they
+    /// are not seen, that Input Monitoring is missing (the menu's next item opens where it is given).
+    static func hint(keysWatched: Bool, always: Bool, keys: String) -> String {
+        keysWatched ? Lang.tr("Shortcut: {keys}", ["keys": keys]) : Lang.tr("Shortcut needs Input Monitoring")
+    }
+
+    /// The card at the top of the menu: how things stand (`s`), in its colour, and what the keys named `keys` do.
+    static func card(_ s: MenuState, keysWatched: Bool, keys: String) -> [MenuCard.Row] {
+        [MenuCard.Row(symbol: s.symbol, color: s.hears ? .systemRed : s.connected ? .systemBlue : .systemOrange,
+                      text: s.line),
+         MenuCard.Row(symbol: keysWatched ? "keyboard" : "exclamationmark.triangle.fill",
+                      color: keysWatched ? .secondaryLabelColor : .systemRed,
+                      text: hint(keysWatched: keysWatched, always: s.always, keys: keys), small: true)]
     }
 
     /// The icon, the trigger and the first line of the conversation; on the main thread.
     func setUp() {
-        agent.ear.always = true                          // each start, whatever was chosen the last time
+        agent.ear.always = true                          // until the core's settings say (took)
         trigger = Trigger(codes: keys, fired: { [weak self] in
             guard let self else { return }
-            if agent.ear.always {
-                always(false)
-            } else {
-                listen(!agent.ear.listening)
-            }
+            listen(!agent.ear.hears)
         }, twice: { [weak self] in self?.always(true) })
-        chat.menu = menu                                 // the same menu from the panel: the item may not fit the bar
         let item = NSStatusBar.system.statusItem(withLength: Mark.icon.size.width)
         menu.delegate = self
         fill()
@@ -103,13 +109,10 @@ final class MenuBar: NSObject, NSMenuDelegate {
     /// and the menu and the conversation say so.
     func watching(keys: Bool) {
         keysWatched = keys
-        chat.add(["who": "note", "text": hint, "tone": keys ? "tip" : "error"])
+        if !keys {
+            chat?.add(["who": "note", "text": hint, "tone": "error"])
+        }
         draw()
-    }
-
-    /// What the core says about the model providers (POST /show {"providers"}); on the main thread.
-    func providers(_ status: [String: Any]) {
-        models.update(status)
     }
 
     /// Show the agent's state anew; from any thread.
@@ -119,20 +122,25 @@ final class MenuBar: NSObject, NSMenuDelegate {
         }
     }
 
-    /// Esc from the user (Watch): stop listening, as the core stops what is under way.
+    /// Esc from the user (Watch): hearing for now ends, as the core stops what is under way; all the time stays.
     func escaped() {
         if agent.ear.listening {
-            listen(false)
+            rest()
         }
     }
 
-    private func listen(_ on: Bool) {
-        agent.ear.listening = on                         // the agent tells us to refresh
+    /// Hearing for now ends, and the hint that said so goes; all the time stays as it is.
+    private func rest() {
+        agent.ear.stop()
+        overlay.hint("")
+    }
+
+    /// Hear the user now, or nothing at all, all the time included (Ear.listen): the menu's item, the trigger key, or
+    /// the window's microphone.
+    func listen(_ on: Bool) {
+        agent.ear.listen(on)                             // the agent tells us to refresh
         let s = agent.menuState()
-        let stop = keysWatched ? Lang.tr("tap {keys} again to stop", ["keys": keyNames])
-            : Lang.tr("click Stop listening in the menu to stop")
-        overlay.hint(on ? (s.connected ? Lang.tr("Listening… ({stop})", ["stop": stop])
-                           : Lang.tr("Core not connected; nothing said is heard")) : "")
+        overlay.hint(on ? (s.connected ? Lang.tr("Listening…") : Lang.tr("Not connected")) : "")
     }
 
     /// The icon as things stand; on the main thread. The menu is filled as it opens (menuNeedsUpdate): filled as each
@@ -183,33 +191,41 @@ final class MenuBar: NSObject, NSMenuDelegate {
         fill()
     }
 
-    /// The menu as things stand.
+    /// The menu as things stand: the window's settings (the models are there); how things stand and what the user's
+    /// hand can do about it (listening, stopping, the window); the trigger key; updating and quitting Kalino.
     private func fill() {
         let s = agent.menuState()
         menu.removeAllItems()
-        models.add(to: menu)
-        menu.addItem(.separator())
-        menu.addItem(MenuCard.item([
-            MenuCard.Row(symbol: s.symbol, color: s.hears ? .systemRed : s.connected ? .systemBlue : .systemOrange,
-                         text: s.line),
-            MenuCard.Row(symbol: keysWatched ? "keyboard" : "exclamationmark.triangle.fill",
-                         color: keysWatched ? .secondaryLabelColor : .systemRed, text: hint, small: true),
-        ]))
+        if chat != nil {
+            add(Lang.tr("Settings…"), #selector(openSettings)).image = NSImage(systemSymbolName: "gearshape",
+                                                                             accessibilityDescription: nil)
+            menu.addItem(.separator())
+        }
+        menu.addItem(MenuCard.item(MenuBar.card(s, keysWatched: keysWatched, keys: keyNames)))
+        if !keysWatched {
+            add(Lang.tr("Open Input Monitoring Settings…"), #selector(openInputMonitoring))
+        }
         add(s.listenTitle, #selector(toggleListening))
-        add(Lang.tr("Always listen (no key)"), #selector(toggleAlways)).state = s.always ? .on : .off
-        add(Lang.tr("Stop what is under way"), #selector(stopWork))
-        menu.addItem(.separator())
-        let switching = ChatPanel.switching(hide: chat.shown)
-        let talk = add(switching.title, #selector(toggleChat))
-        talk.image = NSImage(systemSymbolName: switching.symbol, accessibilityDescription: nil)
-        if let keys = chat.shortcut {
-            talk.keyEquivalent = keys.letter
-            talk.keyEquivalentModifierMask = keys.flags
+        add(Lang.tr("Always listen"), #selector(toggleAlways)).state = s.always ? .on : .off
+        add(Lang.tr("Stop"), #selector(stopWork))
+        if let chat {
+            menu.addItem(.separator())
+            let hide = chat.shown
+            let talk = add(hide ? Lang.tr("Hide window") : Lang.tr("Show window"),
+                           #selector(toggleChat))
+            talk.image = NSImage(systemSymbolName: hide ? "eye.slash" : "bubble.left.and.bubble.right",
+                                 accessibilityDescription: nil)
+            if let keys = chat.shortcut {
+                talk.keyEquivalent = keys.letter
+                talk.keyEquivalentModifierMask = keys.flags
+            }
         }
         menu.addItem(.separator())
-        add(Lang.tr("Change the shortcut…"), #selector(changeKey))
-        add(Lang.tr("Reset the shortcut to Right Command"), #selector(resetKey))
+        add(Lang.tr("Change shortcut…"), #selector(changeKey))
+        add(Lang.tr("Reset shortcut"), #selector(resetKey))
         menu.addItem(.separator())
+        add(Lang.tr("Check for updates"), #selector(updateKalino)).image = NSImage(systemSymbolName: "arrow.down.circle",
+                                                                             accessibilityDescription: nil)
         add(Lang.tr("Quit Kalino"), #selector(quit))
     }
 
@@ -222,33 +238,55 @@ final class MenuBar: NSObject, NSMenuDelegate {
     }
 
     @objc private func toggleListening() {
-        listen(!agent.ear.listening)
+        listen(!agent.ear.hears)
     }
 
     @objc private func toggleAlways() {
         always(!agent.ear.always)
     }
 
-    /// Heard all the time or not, kept for the next start; a tap's listening ends either way.
-    private func always(_ on: Bool) {
+    /// Heard all the time or not; hearing for now stays as it is. The menu's item, the trigger key tapped twice, or the
+    /// window's settings.
+    func always(_ on: Bool) {
         agent.ear.always = on
-        agent.ear.listening = false
-        overlay.hint(on ? Lang.tr("Always listening: on (tap {keys} to turn it off)", ["keys": keyNames])
-                        : Lang.tr("Always listening: off"))
+        agent.inbox.post(Setting.configure(Setting.alwaysListen, on))       // kept by the core, which says it back
+        overlay.hint(on ? Lang.tr("Always listen: on", ["keys": keyNames])
+                        : Lang.tr("Always listen: off"))
         draw()
     }
 
+    @objc private func openInputMonitoring() {
+        Permissions.open("input")
+    }
+
     @objc private func stopWork() {
-        listen(false)
-        agent.hand.escaped(at: monotonic())             // as Esc: the core stops what is under way
+        stop()
+    }
+
+    /// Stop what is under way and the hearing for now, as Esc does (the core hears it): the menu's item, or the stop
+    /// in the window's page. All the time stays as it is.
+    func stop() {
+        rest()
+        agent.hand.escaped(at: monotonic())
     }
 
     @objc private func toggleChat() {
-        chat.toggle()
+        chat?.toggle()
+    }
+
+    @objc func openSettings() {
+        chat?.settings()
+    }
+
+    /// Kalino updated as kalino update does it: the core is asked to (its inbox), and the window's settings, where the
+    /// update shows how it goes, are opened.
+    @objc private func updateKalino() {
+        agent.inbox.post(["kind": "update"])
+        chat?.settings()
     }
 
     @objc private func changeKey() {
-        overlay.hint(Lang.tr("Press the key you want to start speaking with (Esc gives up)"))
+        overlay.hint(Lang.tr("Press a new shortcut"))
         trigger.capture { [weak self] code in
             self?.captured(code)
         }
@@ -260,7 +298,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
             return
         }
         if TriggerKey.typing(code) {
-            overlay.hint(Lang.tr("{key} is a key for typing, not a good shortcut", ["key": TriggerKey.name(code)]))
+            overlay.hint(Lang.tr("{key} can't be a shortcut", ["key": TriggerKey.name(code)]))
             return
         }
         setKeys([code])
@@ -271,12 +309,41 @@ final class MenuBar: NSObject, NSMenuDelegate {
     }
 
     private func setKeys(_ codes: [Int]) {
-        UserDefaults.standard.set(codes, forKey: MenuBar.triggerKey)
+        keys = codes
         trigger.codes = codes
+        agent.inbox.post(Setting.configure(Setting.listenKey, codes))       // kept by the core, which says it back
         overlay.hint(Lang.tr("Shortcut: {keys}", ["keys": keyNames]))
+        keysChanged?()
     }
 
-    @objc private func quit() {
+    /// Kalino's settings as the core keeps them (its config message): the keys and whether the user is heard all the
+    /// time, done here. Keys an older Kalino kept in this Mac's defaults (triggerKey) go to the core once, where the
+    /// core has its default, and leave the defaults; on the main thread.
+    func took(_ config: [String: Any]) {
+        if let language = config["language"] as? String, Lang.use(language) {
+            languageChanged?()
+        }
+        if let codes = Setting.value(config, Setting.listenKey) as? [Int], !codes.isEmpty, codes != keys {
+            keys = codes
+            trigger.codes = codes
+            keysChanged?()
+        }
+        // the setting changed: checked against the setting, never against the microphone turned off
+        if let all = Setting.value(config, Setting.alwaysListen) as? Bool, all != agent.ear.setting {
+            agent.ear.always = all
+            draw()
+        }
+        if let older = UserDefaults.standard.array(forKey: MenuBar.triggerKey) as? [Int] {
+            if !older.isEmpty, older != [TriggerKey.rightCommand], Setting.atDefault(config, Setting.listenKey) {
+                agent.inbox.post(Setting.configure(Setting.listenKey, older))
+            }
+            UserDefaults.standard.removeObject(forKey: MenuBar.triggerKey)
+        }
+    }
+
+    /// Quit Kalino: the menu's item, or the window's page; the app's core first.
+    @objc func quit() {
+        beforeQuit?()
         NSApp.terminate(nil)
     }
 }

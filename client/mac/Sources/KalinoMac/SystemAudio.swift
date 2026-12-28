@@ -31,7 +31,11 @@ final class SystemAudio: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked 
         }
         begun.wait()
         let recording = try made.value.get()
-        defer { Task { try? await recording.stopCapture() } }
+        Recordings.add(recording)                   // stopped before the agent ends, should it end first
+        defer {
+            Recordings.remove(recording)
+            Task { try? await recording.stopCapture() }
+        }
         while true {
             let piece = pieces.take(timeout: SystemAudio.quiet) ?? lock.withLock { whole.silence(now: SystemAudio.now) }
             if let ended = lock.withLock({ ended }) {

@@ -72,15 +72,18 @@ pub const PORT_HELD: &str = "another sign-in waiting there (Codex's uses it too)
 pub const NOT_ELIGIBLE: &str = "subscription_sharing_user_not_eligible";
 pub const LIMIT: &str = "subscription_sharing_usage_limit_exceeded";
 pub const UNSUPPORTED: &str = "subscription_sharing_unsupported_capability";
+/// What a request asks for in fast mode (kalino start --fast): the service tier "priority", as Codex's fast mode asks
+/// for it. Its replies come sooner and use more of the plan.
+pub const FAST_TIER: &str = "priority";
 
-/// Where the grant is kept: the config folder's chatgpt.json.
+/// Where the grant is kept: chatgpt.json in Kalino's folder.
 pub fn store() -> PathBuf {
-    places::config().join("chatgpt.json")
+    places::kalino().join("chatgpt.json")
 }
 
 /// Where this machine's opaque id for OpenAI is kept.
 pub fn host_file() -> PathBuf {
-    places::config().join("chatgpt-host.json")
+    places::kalino().join("chatgpt-host.json")
 }
 
 /// The sign-in page. The optional login_hint and id_token_hint are left out: both would put the user's email in the
@@ -752,6 +755,7 @@ pub struct ChatGPTClient {
     pub keep_reasoning: bool,            // ask for encrypted reasoning so it can go back in the next request
     pub sockets: Arc<Sockets>,
     pub drop_after: f64,                 // DROP_AFTER, but in the tests
+    pub fast: bool,                      // each request asks for FAST_TIER
     without: Mutex<HashSet<String>>,     // request fields the plan turned down once
     efforts: Mutex<HashMap<String, String>>,   // an effort the model turned down -> the one it takes instead
 }
@@ -759,12 +763,12 @@ pub struct ChatGPTClient {
 impl ChatGPTClient {
     pub fn new(model: &str, session: Arc<dyn Tokens>, sockets: Arc<Sockets>) -> ChatGPTClient {
         ChatGPTClient { model: model.into(), session, timeout: 120.0, keep_reasoning: true, sockets,
-                        drop_after: DROP_AFTER, without: Mutex::default(), efforts: Mutex::default() }
+                        drop_after: DROP_AFTER, fast: false, without: Mutex::default(), efforts: Mutex::default() }
     }
 
-    /// The models the account's plan offers, in the order its catalog gives them, hidden ones left out. The catalog
-    /// is {"models": [{"slug", "visibility", ...}]}, not the API's usual {"data": [...]}, so it is read as it comes.
-    pub fn models(&self, url: &str) -> Result<Vec<String>, Error> {
+    /// The plan's catalog as it comes: {"models": [{"slug", "visibility", "service_tiers", ...}]}, not the API's usual
+    /// {"data": [...]}.
+    fn catalog(&self, url: &str) -> Result<Value, Error> {
         let mut got = Value::Null;
         for attempt in 0..2 {
             let headers: [Header; 1] = [("Authorization".into(), format!("Bearer {}", self.session.token()?))];
@@ -783,9 +787,30 @@ impl ChatGPTClient {
                 Err(e) => return Err(e.into()),
             }
         }
+        Ok(got)
+    }
+
+    /// The models the account's plan offers, in the order its catalog gives them, hidden ones left out.
+    pub fn models(&self, url: &str) -> Result<Vec<String>, Error> {
+        let got = self.catalog(url)?;
         Ok(values::list(&got, "models").iter()
             .filter(|m| or(m, "slug").is_some() && m.get("visibility").and_then(Value::as_str).unwrap_or("list") == "list")
             .filter_map(|m| m["slug"].as_str().map(str::to_string)).collect())
+    }
+
+    /// Whether the plan's catalog offers this client's model fast mode, read as Codex reads it: a service tier
+    /// FAST_TIER, or the speed tier "fast". None when the model is not listed, or its entry names no tiers.
+    pub fn offers_fast(&self, url: &str) -> Result<Option<bool>, Error> {
+        let got = self.catalog(url)?;
+        let Some(entry) = values::list(&got, "models").iter().find(|m| m["slug"] == self.model.as_str()) else {
+            return Ok(None);
+        };
+        let (tiers, speeds) = (entry["service_tiers"].as_array(), entry["additional_speed_tiers"].as_array());
+        if tiers.is_none() && speeds.is_none() {
+            return Ok(None);
+        }
+        let tier = tiers.into_iter().flatten().any(|t| t["id"] == FAST_TIER);
+        Ok(Some(tier || speeds.into_iter().flatten().any(|s| s == "fast")))
     }
 
     /// One request on a connection: the response its final event carries, the items each
@@ -878,6 +903,9 @@ impl ChatGPTClient {
             if self.keep_reasoning && !lock(&self.without).contains("include") {
                 kw.insert("include".into(), json!(["reasoning.encrypted_content"]));
             }
+            if self.fast && !lock(&self.without).contains("service_tier") {
+                kw.insert("service_tier".into(), json!(FAST_TIER));
+            }
             let t0 = Instant::now();
             let e = match self.exchange(&kw, t0, apart, stop, grew) {
                 Ok(Exchange::Done(resp, done, first)) => return Ok(reply(&resp, done, first, t0)),
@@ -905,9 +933,10 @@ impl ChatGPTClient {
                     continue;
                 }
             }
-            if code == UNSUPPORTED {                   // a field this plan route does not take: drop it once
+            if code == UNSUPPORTED || e.param == "service_tier" {   // a field this route does not take: drop it once
                 let text = e.text.to_lowercase();
-                let gone = ["include", "reasoning"].into_iter().find(|f| text.contains(f) && !lock(&self.without).contains(*f));
+                let gone = ["include", "reasoning", "service_tier"].into_iter()
+                    .find(|f| (text.contains(f) || e.param == *f) && !lock(&self.without).contains(*f));
                 if let Some(f) = gone {
                     lock(&self.without).insert(f.into());
                     continue;

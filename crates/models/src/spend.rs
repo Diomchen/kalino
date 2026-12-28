@@ -3,8 +3,9 @@
 //! A call is priced from the usage its reply reports, at the model's prices below. The ledger keeps the sum spent in a
 //! file that every process naming it shares (a run of many tasks is many processes, Python's and this core's alike:
 //! the file is the same to the byte), and refuses a call once the sum reaches the cap. The cap is 0 unless one is
-//! given: a paid call needs a sum approved for it. A model with no prices here cannot be counted, so it is refused
-//! too, and so is every call while the file cannot be read or written.
+//! given: a paid call needs a sum approved for it. A model with no prices here is counted at the highest prices of its
+//! maker's here (highest), high rather than low, so the cap holds for it too; every call is refused while the file
+//! cannot be read or written.
 //!
 //! What a call may cost is set aside in the file before it is made, and corrected once it is over (counted). So calls
 //! under way at once, in one process or several, cannot pass the cap together, and one whose end is never heard (the
@@ -44,31 +45,66 @@ impl Prices {
 /// the long ones).
 type Row = (&'static str, (f64, f64, f64, f64), i64, Option<(f64, f64, f64, f64)>);
 
-// platform.claude.com/docs/en/about-claude/pricing, read 2026-12-17. A Claude Haiku 5.5 request's prompt counts all
-// its input tokens, cache reads and writes included; one over 100,000 pays the higher prices throughout. The same
-// page, read 2026-12-19: one price across the whole 1M context for the others. api-docs.deepseek.com/quick_start/
-// pricing, read 2026-12-19: the peak-hour prices (off-peak is half). aistudio.google.com/docs/pricing, read
-// 2026-12-19, paid tier: Gemini 3.8 and 3.6 Flash at the list prices that take over from the half-price introductory
-// ones on 2027-01-01, counted high rather than low. developers.openai.com/api/docs/pricing, read 2026-12-19, standard
-// tier: cached input is the cache read; writing costs nothing extra.
+// Read 2026-12-27, each maker's own page. platform.claude.com/docs/en/about-claude/pricing: the 5-minute cache write
+// and the cache hit; a Claude Haiku 5.5 request's prompt counts all its input tokens, cache reads and writes included,
+// and one over 100,000 pays the higher prices throughout; the others one price across the whole 1M context.
+// api-docs.deepseek.com/quick_start/pricing: the peak-hour prices (off-peak is half), counted high; the retired
+// deepseek-v4-flash names are billed as deepseek-flash. developers.openai.com/api/docs/pricing, standard tier: cached
+// input is the cache read, writing costs nothing extra, a request over 272,000 input tokens pays the long prices; a
+// model with no cached price counts its cache reads at the input price. aistudio.google.com/docs/pricing, paid tier:
+// the context-caching price is the cache read; Gemini 3.8 and 3.6 Flash at the list prices that take over from the
+// half-price introductory ones on 2027-01-01, and Gemini 4's cache writes at the 1.25 times the input they cost from
+// 2027-01-12, both counted high rather than low.
 const ROWS: &[Row] = &[
-    ("claude-haiku-5-5", flat(0.10, 0.50, 0.125, 0.01), 100_000, Some(flat(0.50, 2.50, 0.625, 0.05))),
-    ("claude-sonnet-5-5", flat(2.00, 10.00, 2.50, 0.10), 0, None),
-    ("claude-opus-5-5", flat(4.00, 20.00, 5.00, 0.20), 0, None),
     ("claude-fable-5-2", flat(8.00, 40.00, 10.00, 0.20), 0, None),
+    ("claude-fable-5-1", flat(10.00, 50.00, 12.50, 0.25), 0, None),
+    ("claude-fable-5", flat(10.00, 50.00, 12.50, 1.00), 0, None),
+    ("claude-opus-5-6", flat(4.00, 20.00, 5.00, 0.20), 0, None),
+    ("claude-opus-5-5", flat(4.00, 20.00, 5.00, 0.20), 0, None),
+    ("claude-opus-5", flat(5.00, 25.00, 6.25, 0.50), 0, None),
+    ("claude-sonnet-5-6", flat(2.00, 10.00, 2.50, 0.10), 0, None),
+    ("claude-sonnet-5-5", flat(2.00, 10.00, 2.50, 0.10), 0, None),
+    ("claude-sonnet-5", flat(2.00, 10.00, 2.50, 0.20), 0, None),
+    ("claude-haiku-5-5", flat(0.10, 0.50, 0.125, 0.01), 100_000, Some(flat(0.50, 2.50, 0.625, 0.05))),
     ("deepseek-flash", flat(0.30, 1.20, 0.0, 0.006), 0, None),
+    ("deepseek-v4-flash", flat(0.30, 1.20, 0.0, 0.006), 0, None),
+    ("deepseek-v4-flash-vision-exp", flat(0.30, 1.20, 0.0, 0.006), 0, None),
+    ("deepseek-v4-pro", flat(1.32, 3.96, 0.0, 0.044), 0, None),
+    ("gemini-4-carbon", flat(4.00, 20.00, 5.00, 0.20), 0, None),
+    ("gemini-4-neon", flat(3.00, 15.00, 3.75, 0.15), 0, None),
+    ("gemini-4-hydrogen", flat(1.50, 7.50, 1.875, 0.075), 0, None),
+    ("gemini-helium", flat(1.50, 7.50, 0.0, 0.075), 0, None),
     ("gemini-3.8-flash", flat(1.50, 7.50, 0.0, 0.15), 0, None),
     ("gemini-3.6-flash", flat(1.50, 7.50, 0.0, 0.15), 0, None),
-    ("gemini-3-flash-preview", flat(0.50, 3.00, 0.0, 0.05), 0, None),
     ("gemini-3.5-flash-lite", flat(0.30, 2.50, 0.0, 0.03), 0, None),
+    ("gemini-3.1-pro-preview", flat(2.00, 12.00, 0.0, 0.20), 200_000, Some(flat(4.00, 18.00, 0.0, 0.40))),
     ("gemini-3.1-flash-lite", flat(0.25, 1.50, 0.0, 0.025), 0, None),
-    ("gpt-5.6-luna", flat(0.20, 1.20, 0.0, 0.02), 0, None),
-    ("gpt-5.6-terra", flat(2.00, 12.00, 0.0, 0.20), 0, None),
-    ("gpt-5.6-sol", flat(5.00, 30.00, 0.0, 0.50), 0, None),
-    ("gpt-5.5", flat(5.00, 30.00, 0.0, 0.50), 0, None),
-    ("gpt-5.4", flat(2.50, 15.00, 0.0, 0.25), 0, None),
+    ("gemini-3-flash-preview", flat(0.50, 3.00, 0.0, 0.05), 0, None),
+    ("gemini-2.5-flash-lite", flat(0.10, 0.40, 0.0, 0.01), 0, None),
+    ("gpt-6.3-astra", flat(8.00, 40.00, 0.0, 0.40), 272_000, Some(flat(16.00, 60.00, 0.0, 0.80))),
+    ("gpt-6.2-astra", flat(8.00, 40.00, 0.0, 0.40), 272_000, Some(flat(16.00, 60.00, 0.0, 0.80))),
+    ("gpt-6-astra", flat(10.00, 50.00, 0.0, 1.00), 272_000, Some(flat(20.00, 75.00, 0.0, 2.00))),
+    ("gpt-6.2-sol", flat(2.00, 10.00, 0.0, 0.10), 272_000, Some(flat(4.00, 15.00, 0.0, 0.20))),
+    ("gpt-6.1-sol", flat(2.00, 10.00, 0.0, 0.10), 272_000, Some(flat(4.00, 15.00, 0.0, 0.20))),
+    ("gpt-6-sol", flat(2.00, 10.00, 0.0, 0.20), 272_000, Some(flat(4.00, 15.00, 0.0, 0.40))),
+    ("gpt-6.1-terra", flat(1.00, 5.00, 0.0, 0.05), 272_000, Some(flat(2.00, 7.50, 0.0, 0.10))),
+    ("gpt-6-luna", flat(0.10, 0.50, 0.0, 0.01), 272_000, Some(flat(0.20, 0.75, 0.0, 0.02))),
+    ("gpt-5.6-sol", flat(5.00, 30.00, 0.0, 0.50), 272_000, Some(flat(10.00, 45.00, 0.0, 1.00))),
+    ("gpt-5.6-terra", flat(2.00, 12.00, 0.0, 0.20), 272_000, Some(flat(4.00, 18.00, 0.0, 0.40))),
+    ("gpt-5.6-luna", flat(0.20, 1.20, 0.0, 0.02), 272_000, Some(flat(0.40, 1.80, 0.0, 0.04))),
+    ("gpt-5.5", flat(5.00, 30.00, 0.0, 0.50), 272_000, Some(flat(10.00, 45.00, 0.0, 1.00))),
+    ("gpt-5.5-pro", flat(30.00, 180.00, 0.0, 30.00), 272_000, Some(flat(60.00, 270.00, 0.0, 60.00))),
+    ("gpt-5.4", flat(2.50, 15.00, 0.0, 0.25), 272_000, Some(flat(5.00, 22.50, 0.0, 0.50))),
+    ("gpt-5.4-pro", flat(30.00, 180.00, 0.0, 30.00), 272_000, Some(flat(60.00, 270.00, 0.0, 60.00))),
     ("gpt-5.4-mini", flat(0.75, 4.50, 0.0, 0.075), 0, None),
     ("gpt-5.4-nano", flat(0.20, 1.25, 0.0, 0.02), 0, None),
+    ("gpt-5.2", flat(1.75, 14.00, 0.0, 0.175), 0, None),
+    ("gpt-5.2-pro", flat(21.00, 168.00, 0.0, 21.00), 0, None),
+    ("gpt-5.1", flat(1.25, 10.00, 0.0, 0.125), 0, None),
+    ("gpt-4.1", flat(2.00, 8.00, 0.0, 0.50), 0, None),
+    ("gpt-4.1-mini", flat(0.40, 1.60, 0.0, 0.10), 0, None),
+    ("gpt-4o", flat(2.50, 10.00, 0.0, 1.25), 0, None),
+    ("gpt-4o-mini", flat(0.15, 0.60, 0.0, 0.075), 0, None),
 ];
 
 /// The built-in prices, in the table's order.
@@ -84,15 +120,25 @@ pub fn built_in() -> Vec<(String, Prices)> {
 /// time (it is tiny), so a price added while Kalino runs counts from the next request. `input` and `output` are
 /// needed; a cache price left out counts at the input price (high rather than low). An entry that is wrong is left
 /// out, so that model stays unpriced.
+/// Why a file of prices is not read.
+fn unreadable(file: &str, error: &str) -> String {
+    tr("Cannot read {file}: {error}", &[("file", file), ("error", error)])
+}
+
+/// Why a file of prices that holds something else is not taken.
+pub fn not_prices_line(file: &str) -> String {
+    tr("{file} should hold an object of model names with their prices", &[("file", file)])
+}
+
 pub fn user_prices() -> (Vec<(String, Prices)>, Vec<String>) {
     let path = places::prices_file();
     let file = path.display().to_string();
     let text = match fs::read(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return (vec![], vec![]),
-        Err(e) => return (vec![], vec![tr("Cannot read {file}: {error}", &[("file", &file), ("error", &e.to_string())])]),
+        Err(e) => return (vec![], vec![unreadable(&file, &e.to_string())]),
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(t) => t,
-            Err(e) => return (vec![], vec![tr("Cannot read {file}: {error}", &[("file", &file), ("error", &e.to_string())])]),
+            Err(e) => return (vec![], vec![unreadable(&file, &e.to_string())]),
         },
     };
     let data: Value = match serde_json::from_str(&python_numbers(&text)) {
@@ -100,7 +146,7 @@ pub fn user_prices() -> (Vec<(String, Prices)>, Vec<String>) {
         Err(e) => return (vec![], vec![tr("{file} is not JSON: {error}", &[("file", &file), ("error", &e.to_string())])]),
     };
     let Value::Object(data) = data else {
-        return (vec![], vec![tr("{file} should hold an object of model names with their prices", &[("file", &file)])]);
+        return (vec![], vec![not_prices_line(&file)]);
     };
     let (mut found, mut problems) = (Vec::new(), Vec::new());
     for (model, entry) in &data {
@@ -228,11 +274,34 @@ pub fn priced(model: &str) -> bool {
     prices_of(model).is_some()
 }
 
+/// Who makes a model, as its name says: the part before its first dash (claude, deepseek, gemini, gpt).
+pub fn maker(model: &str) -> &str {
+    model.split('-').next().unwrap_or("")
+}
+
+/// What `model`, which has no prices here, is counted at: the highest of each price in price_table among its maker's
+/// models, their long ones too (among all the models when none is its maker's), so its spending is counted high rather
+/// than low.
+pub fn highest(model: &str) -> Prices {
+    let table = price_table();
+    let theirs = table.iter().any(|(m, _)| maker(m) == maker(model));
+    let mut top = Prices::new(0.0, 0.0, 0.0, 0.0);
+    for (_, p) in table.iter().filter(|(m, _)| !theirs || maker(m) == maker(model)) {
+        for p in std::iter::once(p).chain(p.long.as_deref()) {
+            top.input = top.input.max(p.input);
+            top.output = top.output.max(p.output);
+            top.cache_write = top.cache_write.max(p.cache_write);
+            top.cache_read = top.cache_read.max(p.cache_read);
+        }
+    }
+    top
+}
+
 /// US dollars for one request, from the usage its reply reports, at `prices` (the model's in price_table when not
-/// given; a model with none there costs nothing here, for the ledger refuses its calls before any is made).
+/// given, the highest of its maker's when it has none there).
 pub fn cost(model: &str, input_tokens: i64, output_tokens: i64, cache_write: i64, cache_read: i64,
             prices: Option<&Prices>) -> f64 {
-    let Some(mut p) = prices.cloned().or_else(|| prices_of(model)) else { return 0.0 };
+    let mut p = prices.cloned().or_else(|| prices_of(model)).unwrap_or_else(|| highest(model));
     if p.over != 0 && input_tokens + cache_write + cache_read > p.over {
         if let Some(long) = p.long.take() {
             p = *long;
@@ -242,10 +311,27 @@ pub fn cost(model: &str, input_tokens: i64, output_tokens: i64, cache_write: i64
         + cache_read as f64 * p.cache_read) / 1e6
 }
 
-/// The models with prices here from the same maker as `model` (the part of its name before the first dash).
-pub fn priced_like(model: &str) -> Vec<String> {
-    let maker = model.split('-').next().unwrap_or("");
-    price_table().into_iter().map(|(m, _)| m).filter(|m| m.split('-').next() == Some(maker)).collect()
+/// Keeps a model's input and output prices (US dollars per million tokens) in the price file, its other entries as
+/// they are, so the model is counted at them from its next request on; why not, in words. A file that is not JSON is
+/// not written over.
+pub fn keep_prices(model: &str, input: f64, output: f64) -> Result<(), String> {
+    let path = places::prices_file();
+    let mut have = match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Value::Object(Map::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let Some(entries) = have.as_object_mut() else {
+        return Err(not_prices_line(&path.display().to_string()));
+    };
+    let number = |v: f64| Number::from_f64(v).map_or(Value::Null, Value::Number);
+    entries.insert(model.to_string(), Value::Object(Map::from_iter([("input".to_string(), number(input)),
+                                                                    ("output".to_string(), number(output))])));
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    }
+    let text = json::dumps(&have, json::Style { indent: Some(2), ascii: true }) + "\n";
+    fs::write(&path, text).map_err(|e| e.to_string())
 }
 
 /// A spending cap as the user wrote it ("5", "$2.50"): US dollars, a finite sum of 0 or more; what is wrong, for
@@ -259,12 +345,11 @@ pub fn cap_of(given: &str) -> Result<f64, String> {
     }
 }
 
-/// Why a paid call is not made: the sum approved is spent (Cap), the model has no prices to count it by (Unpriced),
-/// or the ledger's file cannot be read or written (Uncounted).
+/// Why a paid call is not made: the sum approved is spent (Cap), or the ledger's file cannot be read or written
+/// (Uncounted).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Refused {
     Cap(String),
-    Unpriced(String),
     Uncounted { path: PathBuf, why: String },
 }
 
@@ -272,7 +357,6 @@ impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Refused::Cap(said) => f.write_str(said),
-            Refused::Unpriced(model) => write!(f, "no prices for {model}: its calls cannot be counted against the cap"),
             Refused::Uncounted { path, why } => write!(f, "the spending cannot be counted in {}: {why}", path.display()),
         }
     }
@@ -428,14 +512,11 @@ impl Ledger {
         cost(model, input_tokens, output_tokens, cache_write, cache_read, self.prices.as_ref())
     }
 
-    /// Before a call: refuse it when the model cannot be priced, when the cap is reached, or when what is spent and
-    /// what this one may cost would pass it; else set that aside. A call may cost half as much again as the model's
+    /// Before a call: refuse it when the cap is reached, or when what is spent and what this one may cost would pass
+    /// it; else set that aside. A call may cost half as much again as the model's
     /// dearest so far (a conversation grows a little each step), a twentieth of the cap before its first. Give what
     /// it returns to add, keep or release once the call is over.
     pub fn check(&self, model: &str) -> Result<Held, Refused> {
-        if self.prices.is_none() && !priced(model) {
-            return Err(Refused::Unpriced(model.into()));
-        }
         let cap = self.cap;
         self.file(|d| {
             let spent = total(d)?.f();

@@ -39,8 +39,13 @@ pub trait Desktop: Send + Sync {
     fn windows(&self) -> Vec<Value>;
     /// The focused window's id ("" when no window has the focus) and its app's name.
     fn focus(&self) -> (String, String);
-    /// The focused window's controls: [{"ref", "role", "label", "value", "frame", "actions", "selected"}].
-    fn elements(&self) -> Vec<Value>;
+    /// Whether elements() reads the list of the front window's controls: GET /elements is listed only then, and the
+    /// host turns the list on for no other agent.
+    fn reads_elements(&self) -> bool { false }
+    /// The list of the front window's controls (controls::elements_json): [{"ref", "role", "label", "value", "frame",
+    /// "actions", "selected"}], each control's ref held across readings (controls::Refs); and whether the cap or the
+    /// budget cut the reading short (controls::ELEMENTS_PARTIAL). Nothing where the desktop reads no list.
+    fn elements(&self) -> (Vec<Value>, bool) { (Vec::new(), false) }
     /// The screen's size in logical units (the space actions are in) and how many pixels make one.
     fn screen(&self) -> (f64, f64, f64);
     /// What the desktop can and may do, for /health.

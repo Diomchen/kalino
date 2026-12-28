@@ -18,7 +18,8 @@
 use kalino_base::lang::tr;
 use kalino_models::api::{self, Answer, Header};
 use kalino_voice::gateway::Ears;
-use kalino_voice::models::{check, data, hub, Model, Unchecked};
+use kalino_voice::models::{check, checked_record, hub, Model, Unchecked};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Write;
@@ -94,11 +95,27 @@ pub struct Download {
 type Fetching = (Download, Vec<(String, Came)>, Instant, u64);
 
 /// How far the download is, while there is one (None when nothing has to come, or comes any more), and what the user
-/// is to be told of it and has not been yet.
+/// is to be told of it and has not been yet; once one is over, how far it came and why it failed (empty when it did
+/// not), for a window (message).
 #[derive(Default)]
 pub struct Coming {
     now: Mutex<Option<Fetching>>,
     news: Mutex<Vec<String>>,
+    ended: Mutex<Option<(Download, String)>>,
+}
+
+/// What a window calls the voice models' download: the models speech recognition is heard with, all of them in one.
+pub const DOWNLOAD: &str = "asr";
+
+/// The voice models' download as a window is shown it (protocol/schema.json's download): what it is (speech
+/// recognition), how much of all has come, and whether it runs, is done or failed, and then why, in the user's words.
+fn download_shown(d: Download, state: &str, why: &str) -> Value {
+    let mut about = json!({"id": DOWNLOAD, "title": tr("Speech recognition", &[]), "done": d.done, "total": d.total,
+                           "state": state});
+    if !why.is_empty() {
+        about["error"] = json!(why);
+    }
+    json!({"download": about})
 }
 
 /// Whether bytes of the files came in this start.
@@ -147,9 +164,33 @@ impl Coming {
         }
     }
 
-    /// Nothing is coming any more.
-    fn end(&self) {
-        *self.now.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    /// Nothing is coming any more, as `fetched` says: a download there was is over, done or failed (why, as the user
+    /// is told it, its first line: what the rest says is what to do in a terminal).
+    fn end(&self, fetched: &Result<(), String>) {
+        let mut now = self.now.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((mut d, ..)) = now.take() {
+            let why = fetched.as_ref().err().map_or("", |why| why.lines().next().unwrap_or(why.as_str()));
+            if why.is_empty() {
+                d.done = d.total;           // a file found here meanwhile (another revision's) came without its bytes
+            }
+            *self.ended.lock().unwrap_or_else(|e| e.into_inner()) = Some((d, why.to_string()));
+        }
+    }
+
+    /// The download as a window is shown it (download_shown): how far it is while it runs, bytes or none yet, then
+    /// how it ended; None before one began, and while nothing had to come.
+    pub fn message(&self) -> Option<Value> {
+        let now = self.now.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((d, ..)) = now.as_ref() {
+            return Some(download_shown(*d, "running", ""));
+        }
+        let ended = self.ended.lock().unwrap_or_else(|e| e.into_inner());
+        ended.as_ref().map(|(d, why)| download_shown(*d, if why.is_empty() { "done" } else { "failed" }, why))
+    }
+
+    /// Whether a download there was is over, done or failed: what message() gives is how it ended.
+    pub fn ended(&self) -> bool {
+        self.ended.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 }
 
@@ -230,9 +271,9 @@ pub type Progress<'a> = &'a dyn Fn(&str, Came);
 /// the start shows next is the models loading.
 fn get(models: &[Model], coming: &Coming, wanted: &Wanted) -> Result<(), String> {
     let fetched = fetch_from(&hubs(), FIRST, models, &|name, came| coming.came(name, came), &|line| coming.tell(line),
-                             wanted);
-    coming.end();
-    fetched.map_err(|e| e.told())
+                             wanted).map_err(|e| e.told());
+    coming.end(&fetched);
+    fetched
 }
 
 /// These models' files in Hugging Face's cache, each fetched when it is not there, or is there and not what it
@@ -274,7 +315,7 @@ fn hubs() -> Vec<String> {
 /// each hub asked for it said, in turn. Nothing is asked of a hub before the files are `wanted`.
 fn fetch_from(hubs: &[String], first: f64, models: &[Model], progress: Progress, told: &dyn Fn(&str), wanted: &Wanted)
               -> Result<(), NotFetched> {
-    let (hub, record) = (hub(), data().join("checked.json"));
+    let (hub, record) = (hub(), checked_record());
     let mut coming = Vec::new();
     for m in models {
         for (name, bytes, sha) in &m.files {
@@ -588,6 +629,17 @@ fn download(endpoint: &str, hub: &Path, record: &Path, repo: &str, revision: &st
 
 // ------------------------------------------------------------------------------------------ the ears loaded
 
+/// The models the ears are made of: the recognizer, and the microphone's turns (Silero VAD and Smart Turn).
+fn ears_models() -> Vec<Model> {
+    ["recognizer", "silero", "smart_turn"].iter().map(|k| kalino_voice::models::model(k)).collect()
+}
+
+/// The ears' models fetched again where the cache lacks them or has them wrong (their download failed before), how far
+/// as `coming` hears; why they did not come, as the user is told.
+pub fn fetch_ears(coming: &Coming) -> Result<(), String> {
+    get(&ears_models(), coming, &Wanted::yes())
+}
+
 /// The models the ears are made of, fetched first when they are not here yet or not what they should be (how far
 /// that is in `coming`; once they are `wanted`), then loaded: the recognizer with `threads` CPU threads. Not wanted,
 /// what is loaded so far goes.
@@ -597,10 +649,8 @@ pub fn load(threads: usize, coming: &Coming, wanted: &Wanted) -> Result<Arc<Ears
     use kalino_voice::endpoint::Judge;
     use kalino_voice::gateway::{Recognizer, Take};
     use kalino_voice::listen::{Listener, LocalJudge};
-    use kalino_voice::models::model;
     let still = || if wanted.refused() { Err(NOT_WANTED.to_string()) } else { Ok(()) };
-    let models: Vec<Model> = ["recognizer", "silero", "smart_turn"].iter().map(|k| model(k)).collect();
-    get(&models, coming, wanted)?;
+    get(&ears_models(), coming, wanted)?;
     still()?;
     let listener = Arc::new(Listener::load().map_err(|why| did_not_start(&why))?);
     still()?;

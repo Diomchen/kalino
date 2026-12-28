@@ -304,18 +304,5 @@ pub fn display_name(vk: u16) -> String {
 
 /// A key's name for the menu, in the language `code` names.
 pub fn display_name_in(code: &str, vk: u16) -> String {
-    let name = match vk {
-        0xA3 => "Right Ctrl",
-        0xA2 => "Left Ctrl",
-        0xA5 => "Right Alt",
-        0xA4 => "Left Alt",
-        0xA1 => "Right Shift",
-        0xA0 => "Left Shift",
-        0x5C => "Right Win",
-        0x5B => "Left Win",
-        0x5D => "Menu key",
-        0x70..=0x87 => return format!("F{}", vk - 0x6F),
-        _ => "Key code {code}",
-    };
-    lang::tr_in(code, name, &[("code", &vk.to_string())])
+    lang::tr_in(code, &kalino_wire::wire::key_name(false, vk), &[("code", &vk.to_string())])
 }

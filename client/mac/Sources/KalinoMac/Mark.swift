@@ -106,6 +106,32 @@ enum Mark {
         return made
     }
 
+    /// Kalino's own colours, as its site draws the mark: the body, the shadow under it, the eyes; and the dark blue of
+    /// the square the app's icon puts it on, from its top to its bottom.
+    static let colours = (body: rgb(0x47BDB2), shadow: rgb(0x209D93), eyes: rgb(0x283659),
+                          square: (top: rgb(0x1F2A44), bottom: rgb(0x283659)))
+
+    private static func rgb(_ hex: Int) -> CGColor {
+        CGColor(srgbRed: CGFloat(hex >> 16 & 0xFF) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255,
+                blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
+    }
+
+    /// The mark at rest in Kalino's colours, filling `rect` of `g` (whose y goes up, as Core Graphics has it).
+    static func paint(in g: CGContext, _ rect: CGRect) {
+        g.saveGState()
+        g.translateBy(x: rect.minX, y: rect.maxY)
+        g.scaleBy(x: rect.width / box.width, y: -rect.height / box.height)
+        for (colour, parts) in [(colours.shadow, outlines.shadow), (colours.body, [outlines.body]),
+                                (colours.eyes, outlines.eyes)] {
+            g.setFillColor(colour)
+            for p in parts {
+                g.addPath(p)
+                g.fillPath()
+            }
+        }
+        g.restoreGState()
+    }
+
     /// An outline (an SVG path's d) as a path to draw.
     static func path(_ d: String) -> CGPath {
         let p = CGMutablePath()

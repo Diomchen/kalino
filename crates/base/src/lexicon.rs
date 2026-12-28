@@ -5,8 +5,8 @@
 //! language the file has, and the lines the core shows are in the user's language (lang's tr).
 
 use crate::lang::{self, in_language, tr};
-use crate::protocol::{step_parts, Json};
-use crate::{places, py};
+use crate::protocol::{step_parts, Json, UNTIL};
+use crate::py;
 use fancy_regex::{Captures, Regex};
 use serde_json::Value;
 use std::sync::OnceLock;
@@ -141,6 +141,11 @@ pub fn switch_label(app: &str) -> String {
     tr("Switch to {app}", &[("app", &lang::called(app, ""))])
 }
 
+/// What the user hears once the model is changed (the next request goes to it).
+pub fn model_now_line(name: &str) -> String {
+    tr("Switched to {name}", &[("name", name)])
+}
+
 /// What the planner says after one request's max_calls steps: the user's "continue" goes on with it.
 pub fn steps_line(n: usize) -> String {
     tr("That's {n} steps on this; say “continue” to keep going.", &[("n", &n.to_string())])
@@ -237,9 +242,15 @@ pub fn round_line(p: usize, n: usize) -> String {
 // How a planner on a priced API ends a session it may not go on with: the sum approved for paid calls is spent, or
 // the model declined the request.
 
+/// The model's words as Kalino shows them (the window, the terminal, the run's record): the Markdown ** a model puts
+/// round words it stresses taken out, as each place shows text as it is (12-27: "the difference is **84**"). Only
+/// where they come in pairs: a lone one is left.
+pub fn shown(said: &str) -> String {
+    if said.matches("**").count() % 2 == 0 { said.replace("**", "") } else { said.to_string() }
+}
+
 pub fn spend_limit_line() -> String {
-    tr("The spending cap for this API is reached; stopping here. To go on, raise the cap (the menu, or kalino login \
-        <provider> --cap).", &[])
+    tr("Spending has reached the cap, so I stopped. Raise the cap to go on.", &[])
 }
 
 pub fn no_credit_line() -> String {
@@ -334,9 +345,14 @@ pub fn gave_up_line(trouble: &str, server: &str) -> String {
     tr("{what}, so I stopped. {how}", &[("what", &trouble_line(trouble, server)), ("how", &how)])
 }
 
+/// What a word is about, after it: ": " and the names, as the user's language writes it.
+pub fn about_line(names: &str) -> String {
+    tr(": {names}", &[("names", names)])
+}
+
 /// The question that offers candidates.
 pub fn choose_prompt(n: usize, what: &str, names: &str) -> String {
-    let listed = if names.is_empty() { String::new() } else { tr(": {names}", &[("names", names)]) };
+    let listed = if names.is_empty() { String::new() } else { about_line(names) };
     tr("Found {n} {what}{listed}. Which one?", &[("n", &n.to_string()), ("what", what), ("listed", &listed)])
 }
 
@@ -357,18 +373,11 @@ impl Who {
     pub const RUNTIME: &'static str = "runtime";
 }
 
-/// A paid API's model Kalino has no prices for: it cannot keep its spending under the cap, so it is not used.
-pub fn unpriced_line<S: AsRef<str>>(model: &str, like: &[S]) -> String {
-    let like = if like.is_empty() {
-        String::new()
-    } else {
-        format!(": {}", like.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(&tr(", ", &[])))
-    };
-    let file = places::prices_file().display().to_string();
-    tr("Kalino has no prices for the model {model}, so it cannot keep its spending under the cap; pick one it has \
-        prices for{like}", &[("model", model), ("like", &like)])
-        + &tr("; or give the prices of {model} in {file}, input and output in US dollars per million tokens",
-              &[("model", model), ("file", &file)])
+/// A paid API's model Kalino has no prices for: its spending is counted at the highest prices Kalino knows
+/// (spend's highest), so the cap still holds.
+pub fn unpriced_line(model: &str) -> String {
+    tr("Kalino has no prices for {model}, so its spending is counted at the highest prices it knows; it most likely \
+        costs less", &[("model", model)])
 }
 
 pub fn sign_in_failed_line(why: &str) -> String {
@@ -486,16 +495,47 @@ fn float_of(v: &Value) -> Option<f64> {
     }
 }
 
-/// A step in a few words, for the overlay and captions when the model gave none of its own.
+/// A step in a few words, for the overlay and captions when the model gave none of its own. Each drag is one word:
+/// the mouse held and moved (its button pressed, then released) or a drag step, with the move to where it starts; drags
+/// in a row are said once, with how many (a drawing's strokes: "Drag 4 times", not every move of the mouse).
 pub fn step_words(kind: &str, args: &Json) -> String {
-    let mut parts = step_parts(kind, args);
+    let parts = step_parts(kind, args);
     let kinds: Vec<&str> = parts.iter().map(|(k, _)| k.as_str()).collect();
-    if let Some(down) = kinds.iter().position(|k| *k == "mouse_down") {
-        if let Some(up) = kinds[down..].iter().position(|k| *k == "mouse_up") {      // held and moved: a drag
-            parts.splice(down..=down + up, [("drag".to_string(), Json::new())]);
+    // where a drag that starts at `at` ends, where one does
+    let held = |at: usize| match kinds[at] {
+        "drag" => Some(at),
+        "mouse_down" => kinds[at..].iter().position(|k| *k == "mouse_up").map(|n| at + n),
+        _ => None,
+    };
+    let mut said: Vec<(Option<&(String, Json)>, usize)> = Vec::new();     // a step, or how many drags in a row
+    let mut i = 0;
+    while i < parts.len() {
+        let from = if kinds[i] == "move" && i + 1 < parts.len() && held(i + 1).is_some() { i + 1 } else { i };
+        match held(from) {
+            Some(end) => {
+                match said.last_mut() {
+                    Some((None, n)) => *n += 1,
+                    _ => said.push((None, 1)),
+                }
+                i = end + 1;
+            }
+            None => {
+                said.push((Some(&parts[i]), 0));
+                i += 1;
+            }
         }
     }
-    let out: Vec<String> = parts.iter().map(|(k, a)| match k.as_str() {
+    let out: Vec<String> = said.into_iter().map(|(step, drags)| match step {
+        None if drags == 1 => tr("Drag", &[]),
+        None => tr("Drag {n} times", &[("n", &drags.to_string())]),
+        Some((k, a)) => words_of(k, a),
+    }).collect();
+    lang::listed(&out)
+}
+
+/// One step's words (step_words).
+fn words_of(k: &str, a: &Json) -> String {
+    match k {
         "click" => {
             let count = a.get("count").map_or(Some(1), |v| py::int_of(v).ok());
             let did = match (count, arg(a, "button", "left").as_str()) {
@@ -511,7 +551,7 @@ pub fn step_words(kind: &str, args: &Json) -> String {
         "type" => tr("Type “{text}”", &[("text", &short(arg(a, "text", "").trim()))]),
         "keys" | "key_down" | "key_up" => {
             let key = a.get("combo").map_or_else(|| arg(a, "key", ""), py::str_of);
-            let line = match k.as_str() {
+            let line = match k {
                 "keys" => tr("Press {key}", &[]),
                 "key_down" => tr("Hold {key}", &[]),
                 _ => tr("Release {key}", &[]),
@@ -525,10 +565,12 @@ pub fn step_words(kind: &str, args: &Json) -> String {
         }
         "move" => tr("Move the mouse", &[]),
         "drag" => tr("Drag", &[]),
-        "wait" => tr("Wait for the screen", &[]),
+        "wait" => match arg_or_nothing(a, UNTIL).trim() {
+            "" => tr("Wait for the screen", &[]),
+            until => tr("Wait for “{name}”", &[("name", &short(until))]),
+        },
         "mouse_down" => tr("Press the mouse button", &[]),
         "mouse_up" => tr("Release the mouse button", &[]),
         other => other.to_string(),
-    }).collect();
-    out.join(&tr(", ", &[]))
+    }
 }

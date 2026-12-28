@@ -1,4 +1,4 @@
-//! A short-lived pointer mark with an empty input shape. Share the capture lock with the panel.
+//! A short-lived pointer mark with an empty input shape. Shares the capture lock with the screen's pictures.
 use crate::screen::Screen;
 use std::time::{Duration, Instant};
 use x11rb::{
@@ -77,14 +77,13 @@ impl Ring {
         Ok(Self { id, expires: None })
     }
 
-    pub fn update(
-        &mut self,
-        x: &RustConnection,
-        screen: &Screen,
-        point: Option<(i16, i16)>,
-        hidden: bool,
-    ) -> Result<()> {
-        if let Some((u, v)) = point.filter(|_| !hidden) {
+    /// Whether the mark shows now: it is to be taken away when its time is up.
+    pub fn showing(&self) -> bool {
+        self.expires.is_some()
+    }
+
+    pub fn update(&mut self, x: &RustConnection, screen: &Screen, point: Option<(i16, i16)>) -> Result<()> {
+        if let Some((u, v)) = point {
             let mut overlays = screen.overlay.lock().unwrap();
             let area = Rectangle {
                 x: u - R,
@@ -103,10 +102,7 @@ impl Ring {
             x.get_input_focus()?.reply()?;
             overlays.ring = Some((self.id, area));
             self.expires = Some(Instant::now() + Duration::from_millis(450));
-        } else if self
-            .expires
-            .is_some_and(|end| hidden || Instant::now() >= end)
-        {
+        } else if self.expires.is_some_and(|end| Instant::now() >= end) {
             let mut overlays = screen.overlay.lock().unwrap();
             x.unmap_window(self.id)?;
             x.get_input_focus()?.reply()?;

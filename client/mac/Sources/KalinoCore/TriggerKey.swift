@@ -196,12 +196,13 @@ public struct MenuState {
     /// The line at the top of the menu.
     public var line: String {
         let heard = Lang.tr(always ? "Always listening" : listening ? "Listening" : "Not listening")
-        let parts = [connected ? "" : Lang.tr("Core not connected"), heard, status].filter { !$0.isEmpty }
+        let parts = [connected ? "" : Lang.tr("Not connected"), heard, status].filter { !$0.isEmpty }
         return parts.joined(separator: Lang.tr(", "))
     }
 
+    /// The menu's item that starts hearing the user, or stops every hearing (Ear.listen).
     public var listenTitle: String {
-        Lang.tr(listening ? "Stop listening" : "Start listening")
+        Lang.tr(hears ? "Stop listening" : "Start listening")
     }
 
     public func dict() -> [String: Any] {

@@ -2,7 +2,8 @@
 //! limit: an app that has stopped answering holds up no click, which then goes by the model's words alone.
 
 use super::screen::{logical, scale};
-use crate::controls::{in_whole, most, near, near_json, path, path_json, role, Area, Control, Reading, Tree, MOST};
+use crate::controls::{in_whole, most, near, near_json, path, path_json, role, Area, Control, Reading, Tree, LONGEST,
+                      MOST};
 use crate::wire::monotonic;
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -19,7 +20,6 @@ const CALL_MS: u32 = 250;                                   // what an app is gi
 const READ: Duration = Duration::from_millis(400);          // and what reading the controls at a point may take in all
 const WAIT: Duration = Duration::from_millis(700);          // a click waits no longer than this for either
 const START: Duration = Duration::from_secs(5);
-const LONGEST: usize = 200;                                 // characters of a name
 
 /// What a control type is by AT-SPI's name (controls::role).
 fn named(kind: UIA_CONTROLTYPE_ID) -> &'static str {

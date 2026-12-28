@@ -9,13 +9,15 @@ use crate::frame::{shrink, Frame, Region};
 use crate::keys;
 use crate::picture::{png, Format};
 use crate::rest::Redraws;
-use crate::wire::{monotonic, unable, Error, Json};
+use crate::wire::{monotonic, stale, unable, Error, Json};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const WIDTH: usize = 640;
+/// The ref of the one control the stand-in lists (an Open button); an action naming any other ref is stale.
+pub const LISTED: &str = "e1";
 pub const HEIGHT: usize = 400;
 
 struct Screen {
@@ -31,6 +33,7 @@ pub struct FakeDesktop {
     pub shown: Mutex<Vec<Json>>,
     pub opened: Mutex<Vec<String>>,     // the pages open() was asked to open
     pub grabs: AtomicUsize,             // how many times the screen was read
+    pub lists: bool,                    // whether it reads a list of controls (an older agent reads none)
 }
 
 impl FakeDesktop {
@@ -38,7 +41,7 @@ impl FakeDesktop {
         FakeDesktop { redraws: Arc::new(Redraws::new()),
                       screen: Arc::new(Mutex::new(Screen { pixels: vec![40; WIDTH * HEIGHT * 4], focused: 1, caret: 0 })),
                       delay: 0.03, shown: Mutex::new(Vec::new()), opened: Mutex::new(Vec::new()),
-                      grabs: AtomicUsize::new(0) }
+                      grabs: AtomicUsize::new(0), lists: true }
     }
 
     /// Something on the screen that moves on its own (a video, a blinking caret): a small square at the top right
@@ -91,7 +94,12 @@ impl Desktop for FakeDesktop {
     }
 
     fn perform(&self, a: &Action) -> Result<(), Error> {
+        if !a.target.is_empty() && a.target != LISTED && matches!(a.kind.as_str(), "click" | "type" | "press" | "select"
+                                                                                  | "set_value") {
+            return stale(&a.target);        // a ref no reading of the list gave
+        }
         match a.kind.as_str() {
+            "click" if a.target == LISTED => self.draw(300, 200, 40, 20, 250),
             "click" => {
                 if let Some((x, y)) = a.point() {
                     self.draw((x as i64).saturating_sub(24), (y as i64).saturating_sub(24), 48, 48, 250);
@@ -121,12 +129,7 @@ impl Desktop for FakeDesktop {
                 self.screen.lock().unwrap().focused = i + 1;
                 self.draw(0, 0, WIDTH as i64, 20, 60 + i as u8 * 40);
             }
-            "press" | "select" | "set_value" => {
-                if !a.target.starts_with('e') {
-                    return unable(format!("no element {} in the last observation", a.target));
-                }
-                self.draw(300, 200, 40, 40, 180);
-            }
+            "press" | "select" | "set_value" => self.draw(300, 200, 40, 40, 180),
             _ => {}                     // move, drag, mouse and key down or up: nothing to see
         }
         Ok(())
@@ -155,9 +158,13 @@ impl Desktop for FakeDesktop {
         (format!("0x{f:08x}"), if f == 1 { "Finder" } else { "Preview" }.into())
     }
 
-    fn elements(&self) -> Vec<Value> {
-        vec![json!({"ref": "e1", "role": "AXButton", "label": "Open", "value": "", "actions": ["AXPress"],
-                    "selected": false, "frame": {"x": 300, "y": 200, "w": 40, "h": 20}})]
+    fn reads_elements(&self) -> bool {
+        self.lists
+    }
+
+    fn elements(&self) -> (Vec<Value>, bool) {
+        (vec![json!({"ref": LISTED, "role": "AXButton", "label": "Open", "value": "", "actions": ["AXPress"],
+                     "selected": false, "frame": {"x": 300, "y": 200, "w": 40, "h": 20}})], false)
     }
 
     fn screen(&self) -> (f64, f64, f64) {

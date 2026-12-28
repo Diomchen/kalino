@@ -10,22 +10,22 @@
 //! A planner for one API gives its message format and nothing else (Format): how a request is put, how a reply's calls
 //! are read and answered, how a reply goes back and how the trace shows it, and how a question of its own is asked.
 
-use crate::brief::{answers, as_action, became, broke_off, check_answer, done_question, laid_out, only_waits, picture,
-                   reply_text,
-                   round_and_round, screen_date, spend_of, stays_quiet, to_type, url_size, yes_answer, yes_question,
+use crate::brief::{answers, as_action, became, broke_off, check_answer, controls, controls_text, done_question,
+                   found_controls, laid_out, picture, reply_text, round_and_round, same_controls,
+                   screen_date, spend_of, stays_quiet, to_type, url_size, without_controls, yes_answer, yes_question,
                    Acts, Begins, Call, Failed, GivenUp, Heard, Machine, Planner, Writing, UNFINISHED, ZOOMS};
 use crate::brief::{how_it_ran, noted, taken};
 use crate::compact::{starts_over, Compaction, Kept, Steps, MAX_STEPS};
 use kalino_base::json::{self as pyjson, PLAIN};
 use kalino_base::lang::tr;
 use kalino_base::lexicon::{key_refused_line, no_credit_line, plan_limit_line, plan_refused_line, refused_line,
-                           spend_limit_line, steps_line, unpriced_line};
-use kalino_base::protocol::{step_parts, CheckDone, CheckYes, Decision, Json, Observation, Plan, Record, Step};
+                           spend_limit_line, steps_line};
+use kalino_base::protocol::{step_parts, CheckDone, CheckYes, Decision, Element, Json, Observation, Plan, Record, Step};
 use kalino_base::protocol::Since;
 use kalino_models::api::{self, Stop};
 use kalino_models::chatgpt::LIMIT;
 use kalino_models::reply::{Asked, Client, Error, Piece, Reply, CUT_SHORT};
-use kalino_models::spend::{priced_like, Refused};
+use kalino_models::spend::Refused;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,13 +101,39 @@ pub struct Settings {
     /// the screen's actions go as one function, act, with a list of them (chatgpt's ACT); false: each a function of
     /// its own. The kalino crate sets it for every provider in the chat dialect.
     pub act: bool,
+    /// where each request is kept as it goes (kept_request), to see what the model was shown; none: none is kept
+    pub requests: Option<std::path::PathBuf>,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
         Settings { think: "on".into(), effort: "low".into(), width: 1280, max_calls: MAX_STEPS, spoken: false,
                    alongside: false, machine: Machine::default(), runs_on: String::new(), image_max: 6, fold: 3,
-                   act: false }
+                   act: false, requests: None }
+    }
+}
+
+/// A request kept in `folder` as it goes, to see afterwards what the model was shown: `<request>-<n>.json` (a closer
+/// look's is the next n), its pictures each put as how long it was (pictureless), the rest as sent. Only where the user
+/// asked for it (the kalino crate: KALINO_KEEP_REQUESTS), on this computer; one that cannot be written is let go.
+pub fn kept_request(folder: &std::path::Path, request: &str, asked: &Asked) {
+    if std::fs::create_dir_all(folder).is_err() {
+        return;
+    }
+    let n = (1..).find(|n| !folder.join(format!("{request}-{n}.json")).exists()).unwrap_or(1);
+    let text = serde_json::to_string_pretty(&pictureless(&Value::Object(asked.clone()))).unwrap_or_default();
+    let _ = std::fs::write(folder.join(format!("{request}-{n}.json")), text);
+}
+
+/// A request with each picture in it (a data URL, or a long run of base64) put as how long it was.
+pub fn pictureless(v: &Value) -> Value {
+    match v {
+        Value::String(s) if s.starts_with("data:image") || (s.len() > 2000 && !s.contains(' ')) => {
+            json!(format!("<picture, {} characters>", s.len()))
+        }
+        Value::Array(items) => Value::Array(items.iter().map(pictureless).collect()),
+        Value::Object(m) => Value::Object(m.iter().map(|(k, v)| (k.clone(), pictureless(v))).collect()),
+        other => other.clone(),
     }
 }
 
@@ -146,8 +172,15 @@ pub trait Format: Send + Sync + 'static {
     fn decide(&self, reply: &[Value], sx: f64, sy: f64, width: f64, height: f64) -> Result<Decision, Failed>;
 
     /// The messages of the next request: each call of the last reply with its answer (and whether that says it did not
-    /// run), the screenshot, a line on it and the words heard since, where there are any.
-    fn next(&self, url: &str, answers: &[(ToolCall, String, bool)], note: &str, words: &str) -> Vec<Value>;
+    /// run), the screenshot, the list of controls beside it (brief's controls_text), a line on it and the words heard
+    /// since, where there are any.
+    fn next(&self, url: &str, answers: &[(ToolCall, String, bool)], note: &str, words: &str, list: &str) -> Vec<Value>;
+
+    /// Whether what went out once goes out again as it was, the conversation only growing. Else an earlier screenshot's
+    /// list of controls leaves it once a newer screenshot comes (brief's without_controls).
+    fn append_only(&self) -> bool {
+        false
+    }
 
     /// The answers to a reply that looks closer: each zoom with the area enlarged, each other call not run.
     fn closer(&self, reply: &[Value], obs: &Observation, sent: (u32, u32), width: usize) -> Result<Vec<Value>, Failed>;
@@ -230,7 +263,6 @@ pub fn stop_line(e: &Error) -> Option<String> {
     Some(match e {
         Error::Plan { code, .. } => if code == LIMIT { plan_limit_line() } else { plan_refused_line() },
         Error::Account(a) => if a.why == "credit" { no_credit_line() } else { key_refused_line() },
-        Error::Spend(Refused::Unpriced(model)) => unpriced_line(model, &priced_like(model)),
         Error::Spend(Refused::Uncounted { path, why }) => {
             let file = path.display().to_string();
             tr("Kalino cannot keep count of what this API costs in {file} ({error}), so it makes no paid calls. \
@@ -398,19 +430,19 @@ impl<F: Format> Shared<F> {
 
     /// The messages after the conversation so far: with the screenshot, when it was taken (taken); the last call that
     /// ran answered with how it ran where the runtime said (how_it_ran).
-    fn user(&self, st: &State, url: &str, said: &Heard, history: &[Record], unfinished: &str, since: &Since)
+    fn user(&self, st: &State, url: &str, list: &str, said: &Heard, history: &[Record], unfinished: &str, since: &Since)
             -> Vec<Value> {
         let broke = st.broken.as_ref().map_or(String::new(), |b| broke_off(&b.actions, &history[b.seen.min(history.len())..]));
         let history = &history[..st.broken.as_ref().map_or(history.len(), |b| b.seen.min(history.len()))];
         let when = noted(&[&broke, &taken(since)]);
         let Some(last) = st.turns.last() else {
-            return self.format.next(url, &[], &when, &laid_out(&[said.clone()], self.s.spoken, "")[0]);
+            return self.format.next(url, &[], &when, &laid_out(&[said.clone()], self.s.spoken, "")[0], list);
         };
         let words = laid_out(&[last.heard.clone(), said.clone()], self.s.spoken, "")[1].clone();
         let calls = self.format.calls(&last.reply);
         if calls.is_empty() {
             let note = if unfinished.is_empty() { String::new() } else { UNFINISHED.replace("{why}", unfinished) };
-            return self.format.next(url, &[], &noted(&[&note, &when]), &words);
+            return self.format.next(url, &[], &noted(&[&note, &when]), &words, list);
         }
         let records = &history[last.seen.min(history.len())..];
         let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
@@ -429,13 +461,13 @@ impl<F: Format> Shared<F> {
             }
         }
         if stopped {
-            return self.format.next(url, &ran, &when, &words);
+            return self.format.next(url, &ran, &when, &words, list);
         }
         let how = how_it_ran(records);
         if let Some(r) = ran.iter_mut().rev().find(|r| !r.2 && r.0.name != "screenshot").filter(|_| !how.is_empty()) {
             r.1 = how;
         }
-        self.format.next(url, &ran, &noted(&[&round_and_round(&self.run(st)), &when]), &words)
+        self.format.next(url, &ran, &noted(&[&round_and_round(&self.run(st)), &when]), &words, list)
     }
 
     /// Hears one reply as it comes and tells `writing` of it. Only what `type` types is typed (Format::types): another
@@ -444,7 +476,7 @@ impl<F: Format> Shared<F> {
     /// `begins` (set_begins): the model has begun to write it. What came so far is kept as it grows, each call's
     /// arguments apart (a piece is put after those before it, never copied with them). Once the request is given up
     /// (`stop`), no more of its actions is told.
-    fn telling(self: &Arc<Self>, request: &str, reader: Option<Box<dyn ReadsActs>>, stop: &Stop)
+    fn telling(self: &Arc<Self>, request: &str, reader: Option<Box<dyn ReadsActs>>, stop: &Stop, listed: Vec<Element>)
                -> impl Fn(Piece) + Sync + '_ {
         let heard: Mutex<Written> = Mutex::default();
         let reader = Mutex::new(reader);
@@ -458,8 +490,10 @@ impl<F: Format> Shared<F> {
                     b(&request);
                 }
             }
-            let got = reader.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(|r| r.heard(piece))
-                .unwrap_or_default();
+            let listed: Vec<&Element> = listed.iter().collect();
+            let got: Vec<(String, Result<Step, String>)> = reader.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                .map(|r| r.heard(piece)).unwrap_or_default().into_iter()
+                .map(|(said, step)| (said, step.map(|s| found_controls(s, &listed)))).collect();
             if !got.is_empty() {
                 let read: Vec<(String, usize)> = got.iter().filter_map(|(said, step)| step.as_ref().ok()
                     .map(|s| (said.clone(), step_parts(&s.kind, &s.args).len()))).collect();
@@ -499,6 +533,12 @@ impl<F: Format> Shared<F> {
         let said = Heard::of(req);
         let url = picture(&req.observation, self.s.width).map_err(Failed::Picture)?;
         let sent = url_size(&url).map_err(Failed::Picture)?;
+        // the controls listed beside the screenshot, whose numbers the reply's steps are read by
+        let (listed, list) = if self.s.machine.controls {
+            (controls(&req.observation), controls_text(&req.observation))
+        } else {
+            (vec![], String::new())
+        };
         let (conversation, user, gen) = {
             let mut st = self.lock();
             if st.today.is_empty() {
@@ -515,7 +555,14 @@ impl<F: Format> Shared<F> {
             if taken >= self.s.max_calls {
                 return Ok(Decision { kind: "say".into(), text: steps_line(taken), ..Decision::default() });
             }
-            let user = self.user(&st, &url, &said, &req.history, &req.unfinished, &req.since);
+            // a conversation that keeps every list hears "the same" for a list the screenshot before had beside it
+            let list = if self.format.append_only() {
+                let turns: Vec<&[Value]> = st.turns.iter().map(|t| t.user.as_slice()).collect();
+                same_controls(&list, &turns).to_string()
+            } else {
+                list
+            };
+            let user = self.user(&st, &url, &list, &said, &req.history, &req.unfinished, &req.since);
             self.format.collapse(&self.s, &mut st.turns);
             let mut conversation = self.conversation(&st, None);
             conversation.extend(user.iter().cloned());
@@ -539,8 +586,11 @@ impl<F: Format> Shared<F> {
                 all.extend(between.iter().cloned());
                 self.format.request(&self.context(&st), all)
             };
+            if let Some(folder) = &self.s.requests {
+                kept_request(folder, &req.request, &asked);
+            }
             let reader = if streams { self.format.act_reader(&self.s, scale.0, scale.1, scale.2, scale.3) } else { None };
-            let grew = self.telling(&req.request, reader, stop);
+            let grew = self.telling(&req.request, reader, stop, listed.iter().map(|e| (*e).clone()).collect());
             let r = self.client.send(&asked, Some(stop), Some(&grew));
             kept = match asked.get_mut(key).map(Value::take) {
                 Some(Value::Array(all)) => Some(all),
@@ -574,13 +624,15 @@ impl<F: Format> Shared<F> {
             return Err(Failed::Runtime(format!("{}'s reply ran out of tokens", self.format.who())));
         }
         let d = self.format.decide(&r.content, scale.0, scale.1, scale.2, scale.3)?;
+        let d = Decision { step: d.step.map(|s| found_controls(s, &listed)), ..d };
+        let user = if self.format.append_only() { user } else { without_controls(&user) };
         let turn = Exchange { user, reply: r.content.clone(), seen: req.history.len(), heard: said, tokens: r.prompt_tokens(),
                               gen, between, collapsed: false };
         let mut st = self.lock();
         st.told.remove(&req.request);
         if st.early.remove(&req.request) {        // accepted as it came: some of its actions ran
             self.join(&mut st, turn);
-        } else if !only_waits(req, &d) && !stop.is_set() {
+        } else if !stop.is_set() {
             st.pending.insert(req.request.clone(), turn);
         }
         Ok(d)
@@ -739,7 +791,3 @@ impl<F: Format> Planner for HostedPlanner<F> {
         *self.shared.acts.lock().unwrap_or_else(|e| e.into_inner()) = acts;
     }
 }
-
-#[cfg(test)]
-#[path = "../../../tests/rust/planner/hosted.rs"]
-pub(crate) mod tests;

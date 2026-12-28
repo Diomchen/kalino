@@ -95,7 +95,8 @@ fn screen(rid: &str) -> Observation {
     Observation { obs_id: rid.into(), t: 0.0.into(), clock: "2025-01-06T10:00:00+00:00".into(), tz: "UTC".into(),
                   frontmost: "Files".into(), focused: "w1".into(),
                   windows: vec![Window { id: "w1".into(), app: "Files".into(), title: "下载".into(), frame, document: String::new() }],
-                  elements: vec![], screen: Screen { width: 1920.into(), height: 1080.into(), scale: 1.0.into(), origin: "top-left".into() },
+                  elements: vec![], elements_partial: false,
+                  screen: Screen { width: 1920.into(), height: 1080.into(), scale: 1.0.into(), origin: "top-left".into() },
                   image: String::new() }
 }
 

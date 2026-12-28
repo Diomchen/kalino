@@ -15,6 +15,11 @@ use kalino_base::{keys, py};
 use serde_json::Value;
 use std::sync::OnceLock;
 
+/// Words of the screen in quotes, as a question about them gives them.
+fn quoted(text: &str) -> String {
+    tr("“{text}”", &[("text", text)])
+}
+
 pub const CONTROL_ROLES: &[&str] = &["AXButton", "AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXLink",
     "AXMenuBarItem",
     // the same controls as AT-SPI names them on Linux
@@ -265,7 +270,7 @@ pub fn refuse(step: &Step, element: Option<&Element>, words: bool, asks: &[&str]
                     whys.push(why);
                 }
             }
-            whys.join(&tr(", ", &[]))
+            lang::listed(&whys)
         }
         "keys" => {
             let combo = keys::combo(&step.args.get("combo").map_or(String::new(), py::str_of));
@@ -275,7 +280,7 @@ pub fn refuse(step: &Step, element: Option<&Element>, words: bool, asks: &[&str]
         "type" => {
             let text = step.args.get("text").map_or(String::new(), py::str_of);
             let erased = if asks.contains(&"delete") { erasing(&text) } else { None };
-            erased.map_or(String::new(), |m| tr("“{text}”", &[("text", m.trim())]))
+            erased.map_or(String::new(), |m| quoted(m.trim()))
         }
         "press" | "click" => {
             let mut texts = Vec::new();
@@ -290,7 +295,7 @@ pub fn refuse(step: &Step, element: Option<&Element>, words: bool, asks: &[&str]
             for text in &texts {
                 for kind in asks {
                     if let Ok(Some(m)) = found(kind).find(text) {
-                        return tr("“{text}”", &[("text", m.as_str())]);
+                        return quoted(m.as_str());
                     }
                 }
             }

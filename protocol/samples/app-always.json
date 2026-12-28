@@ -1,0 +1,7 @@
+{
+ "host": {
+  "listening": true,
+  "always": true,
+  "keys": "Right Command"
+ }
+}

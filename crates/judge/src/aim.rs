@@ -89,12 +89,22 @@ fn plain(text: &str) -> String {
     t.trim_end_matches(['.', ':', ' ']).to_string()
 }
 
-/// Whether a control is the one a click names: its label or its value is the name (plain), which a label that holds
-/// the name is not (Allow is not Don't Allow, in any language). What a click is checked by before it goes (other_than),
-/// where reads_as finds the controls it may mean.
+/// Whether a control is the one a click names: its label or its value is the name (plain), or one of the sentences its
+/// label is made of is (X names its like button "2 Likes. Like", what it counts and then what it does: on the user's
+/// Mac on 12-25 a click named Like went 70 points above it, twice, and was not moved onto it). A label that only holds
+/// the name is not it (Allow is not Don't Allow, in any language). What a click is checked by before it goes
+/// (other_than), where reads_as finds the controls it may mean.
 pub fn is_named(name: &str, e: &Element) -> bool {
     let n = plain(name);
-    !n.is_empty() && (plain(&e.label) == n || plain(&e.value) == n)
+    !n.is_empty() && (plain(&e.label) == n || plain(&e.value) == n || sentences(&e.label).iter().any(|s| *s == n))
+}
+
+/// The sentences of a label made of more than one, each plain ("2 Likes. Like": "2 likes" and "like"); none for a
+/// label of one sentence.
+fn sentences(label: &str) -> Vec<String> {
+    let parts: Vec<String> = spelled(label).split(". ").flat_map(|p| p.split('\u{3002}')).map(plain)
+        .filter(|p| !p.is_empty()).collect();
+    if parts.len() > 1 { parts } else { Vec::new() }
 }
 
 /// A frame's area.

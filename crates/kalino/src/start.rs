@@ -1,31 +1,40 @@
 //! kalino start: from the command typed to the first words said. The agent comes up on this desktop and the
 //! recognizer on this CPU, both behind the questions; what can stop the start is found out before any is asked; the
 //! model is the one named, the one in use or one picked here, and is kept as soon as it is picked; then the user is
-//! told where what is heard and seen goes, and the session runs until Ctrl-C.
+//! told where what is heard and seen goes, and the session runs until Ctrl-C. Started by an app (--agent), it lives as
+//! long as the app, reads the app's window from the start, and takes the model the window has once the ears are there.
 
 use crate::choose::{self, Chosen};
+use crate::menu::{self, Providers};
 use crate::prompt::{done, note, say, ticking, under_way};
-use crate::providers::{api_names, capped, defined, gaps, goes_to, in_use, keep_in_use, model_arg, name, provider,
-                       provider_of, providers_file, saved, value, Cfg, SettingsError};
+use crate::providers::{api_names, capped, defined, gaps, goes_to, in_use, keep_in_use, left_out_line, model_arg, name,
+                       no_provider_line, provider, provider_of, providers_file, saved, value, Cfg, SettingsError};
 use crate::screen;
 use crate::hearing;
-use crate::session::{Begun, Engine, Options};
+use crate::session::{Begun, Engine, Options, Window};
 use kalino_voice::gateway::Ears;
 use kalino_base::lang::tr;
 use kalino_base::{locks, places, py};
-use kalino_desktop::agent::lacks;
+use kalino_desktop::agent::{lacks, AgentDesktop, Options as Reach};
+use kalino_desktop::drive::Desktop;
 use kalino_desktop::own;
 use kalino_models::chatgpt;
 use kalino_models::spend::{cap_of, Ledger};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// The records of the sessions, a folder each, named by when it began.
+/// What the user hears once Kalino was quit from its menu.
+fn quit_line() -> String {
+    tr("Kalino was quit from its menu; stopped.", &[])
+}
+
+/// The records of the sessions, a folder each, named by when it began: where the setting records says.
 pub fn runs() -> PathBuf {
-    places::data().join("runs")
+    crate::config::records()
 }
 
 /// Days a session's record stays at all.
@@ -33,7 +42,7 @@ pub const KEEP_DAYS: u32 = 14;
 
 /// Held while a kalino start runs: one at a time on a desktop.
 pub fn start_lock() -> PathBuf {
-    places::data().join("start.lock")
+    places::kalino().join("start.lock")
 }
 
 /// The start lock, held until the file goes, its folder made first: an error of kind WouldBlock when another kalino
@@ -42,7 +51,7 @@ pub fn start_lock() -> PathBuf {
 fn hold_start() -> std::io::Result<fs::File> {
     let lock = start_lock();
     if let Some(folder) = lock.parent() {
-        fs::create_dir_all(folder)?;
+        places::private_folder(folder)?;
     }
     locks::held(&lock, false)
 }
@@ -51,15 +60,59 @@ fn hold_start() -> std::io::Result<fs::File> {
 /// be held, which no other start would help.
 fn not_held(e: &std::io::Error) -> String {
     if e.kind() == std::io::ErrorKind::WouldBlock {
-        return tr("Kalino is already running (in another terminal?): one at a time", &[]);
+        return tr("Kalino is already running, one at a time: kalino stop quits it", &[]);
     }
-    tr("Kalino cannot use {file} ({error}): let it write there, or set XDG_DATA_HOME to a folder it can write.",
+    tr("Kalino cannot use {file} ({error}): let it write there, or set KALINO_HOME to a folder it can write.",
        &[("file", &start_lock().display().to_string()), ("error", &e.to_string())])
 }
 
 /// Whether a kalino start is under way on this desktop, in another terminal.
 pub fn running() -> bool {
     matches!(hold_start(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+/// How long kalino stop waits for the Kalino running to end.
+const STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// kalino stop: the Kalino running on this desktop (the process its start lock names) quit. Where the app runs it
+/// (its parent is the app's agent, kalino-agent), the app quits, its window and menu with it, and its core ends with
+/// it; else the core stops as Ctrl-C stops it, and its agent with it. Ok(false) where none runs; why not where it did
+/// not end.
+pub fn stop_running() -> Result<bool, String> {
+    if !running() {
+        return Ok(false);
+    }
+    let core: u32 = fs::read_to_string(start_lock()).ok().and_then(|t| t.trim().parse().ok())
+        .ok_or_else(|| tr("The Kalino running does not say which process it is (an earlier version): quit it from its \
+                           menu", &[]))?;
+    stop_process(core).map_err(|e| tr("Kalino could not be stopped ({why})", &[("why", &e.to_string())]))?;
+    let until = std::time::Instant::now() + STOP_WAIT;
+    while running() {
+        if std::time::Instant::now() > until {
+            return Err(tr("Kalino did not stop within {seconds} seconds", &[("seconds", &STOP_WAIT.as_secs().to_string())]));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(true)
+}
+
+/// The core `core` stopped: its app quit where its parent is one (TERM), else the core as Ctrl-C does (INT).
+#[cfg(unix)]
+fn stop_process(core: u32) -> std::io::Result<()> {
+    let ps = |field: &str, pid: u32| std::process::Command::new("ps").args(["-o", &format!("{field}="), "-p", &pid.to_string()])
+        .output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    let parent: u32 = ps("ppid", core).parse().unwrap_or(0);
+    let app = parent > 1 && Path::new(&ps("comm", parent)).file_name().is_some_and(|n| n == "kalino-agent");
+    let (pid, signal) = if app { (parent, "-TERM") } else { (core, "-INT") };
+    let status = std::process::Command::new("kill").args([signal, &pid.to_string()]).status()?;
+    if status.success() { Ok(()) } else { Err(std::io::Error::other(format!("kill {signal} {pid}: {status}"))) }
+}
+
+/// The core `core` stopped, and what it started with it (its agent).
+#[cfg(windows)]
+fn stop_process(core: u32) -> std::io::Result<()> {
+    let status = std::process::Command::new("taskkill").args(["/PID", &core.to_string(), "/T", "/F"]).status()?;
+    if status.success() { Ok(()) } else { Err(std::io::Error::other(format!("taskkill {core}: {status}"))) }
 }
 
 /// A session as kalino start has it: it plans while the screen still settles, thinks a bounded while, lasts a day,
@@ -72,17 +125,22 @@ pub fn running() -> bool {
 /// thinking steps in Realtime-Bench's runs thinks past 1024 tokens, and at 256 most of the steps cut took longer than
 /// thinking to the end would have. --think-cap sets both.
 ///
-/// Its steps: those of one reply without the screen coming to rest before each where none is needed (blind), up to 12
-/// in one act call (act_most), a reply's actions running once it is read whole, so that its first step looks early and
-/// goes blind as 0.2.0's did. Read as it was written (stream_acts, the default until 12-25), DeepSeek's actions come
-/// at its reply's end, so little was gained, and the first step lost its early look and its blind. --stream-acts turns
-/// that on, --no-blind the blind off (cli's START_OFF), --act-most sets the most.
+/// Its steps: those of one reply without the screen coming to rest before each where none is needed (blind), up to the
+/// setting steps in one act call (act_most, 30 unless the user chooses; 12 until 12-27, when 8 of 558 replies on the
+/// Mac had reached it: a long sum on a calculator, points of a path in Photopea; 15 until 12-28), a reply's actions
+/// running once it is read whole, so that its first step
+/// looks early and goes blind as 0.2.0's did. Read as it was written (stream_acts, the default until 12-25), DeepSeek's
+/// actions come at its reply's end, so little was gained, and the first step lost its early look and its blind.
+/// --stream-acts turns that on, --no-blind the blind off (cli's START_OFF), --act-most sets the most.
 pub fn start_session() -> Options {
-    Options { look: true, jpeg: true, think_cap: 256, api_think_cap: 1024, stream_acts: false, blind: true, act_most: 12,
-              timeout: 86400.0, follow: true, conversation: true, ahead: 1, hold: 0.5, ..Options::default() }
+    Options { look: true, jpeg: true, think_cap: 256, api_think_cap: 1024, stream_acts: false, blind: true,
+              act_most: crate::config::steps(), timeout: 86400.0, follow: true, conversation: true, ahead: 1, hold: 0.5,
+              effort: crate::config::effort(), fast: crate::config::fast(), ..Options::default() }
 }
 
-/// What kalino is asked for on its command line: a model for this time, how it is set up, and the session itself.
+/// What kalino is asked for on its command line: a model for this time, how it is set up, the agent already running
+/// to use (an app's: `agent`, its address; none, one is started) and the file of the agent's token, and the session
+/// itself.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Asked {
     pub api: String,
@@ -93,6 +151,8 @@ pub struct Asked {
     pub threads: i64,
     pub port: i64,
     pub out: String,
+    pub agent: String,
+    pub agent_token_file: String,
     pub settled: bool,                   // the model has just been picked and said, by kalino login
     pub session: Options,
 }
@@ -100,13 +160,25 @@ pub struct Asked {
 impl Default for Asked {
     fn default() -> Asked {
         Asked { api: String::new(), model: String::new(), model_url: String::new(), key_file: String::new(),
-                no_mic: false, threads: 4, port: 0, out: String::new(), settled: false, session: start_session() }
+                no_mic: false, threads: 4, port: 0, out: String::new(), agent: String::new(),
+                agent_token_file: String::new(), settled: false, session: start_session() }
     }
 }
 
 impl Asked {
     pub fn names_a_model(&self) -> bool {
         !self.api.is_empty() || !self.model.is_empty() || !self.model_url.is_empty()
+    }
+
+    /// Whether an app started kalino, its agent running already (--agent): the app's window is where the user types
+    /// to Kalino and picks the model.
+    pub fn by_app(&self) -> bool {
+        !self.agent.is_empty()
+    }
+
+    /// The file of the agent's token: the one given, else the one Kalino keeps (places::agent_token).
+    pub fn token_file(&self) -> PathBuf {
+        if self.agent_token_file.is_empty() { places::agent_token() } else { PathBuf::from(&self.agent_token_file) }
     }
 }
 
@@ -117,21 +189,85 @@ pub const KEEP_SHOTS: usize = 3;
 /// Seconds with no more of the permissions after which the user is told what else to do.
 pub const STILL_MISSING: f64 = 30.0;
 
+/// Seconds between two looks at whether the app that started kalino (KALINO_PARENT) is there still.
+pub const PARENT_EVERY: f64 = 1.0;
+
 /// This desktop, a model and (by the engine) its microphone in one go, then the session until Ctrl-C. One at a time: a
-/// second would drive the same screen and answer the same key.
+/// second would drive the same screen and answer the same key. What this desktop needs for an agent to run on it is
+/// not asked when an app's agent runs already; started by an app, kalino ends once that app is gone (own::follow: the
+/// app names itself in KALINO_PARENT), letting go of the start lock with the rest.
+/// Whether this start is plain kalino in a Mac's terminal (`args`, those after the program's name: none), which opens
+/// Kalino.app in place of running here: the app's window is where Kalino works, and the Mac's permissions are then the
+/// app's alone, given once (a start here would have them be the terminal's). A request, an option or a command runs
+/// here as before (a bench's kalino "...", --no-mic, kalino login, kalino start), and so does a start by the app.
+pub fn opens_the_app(args: &[String], os: &str, by_app: bool) -> bool {
+    os == "macos" && !by_app && args.is_empty()
+}
+
+/// Kalino.app put in place (its agent's --place-app, as the installer does: the newest beside this program, run by it)
+/// and opened; false where either fails (no app beside this program, no desktop to open it on: a login over ssh), and
+/// kalino runs here then.
+fn open_the_app() -> bool {
+    let Some(agent) = own::here().agent() else {
+        return false;
+    };
+    let mut place = std::process::Command::new(&agent);
+    place.arg("--place-app");
+    place.arg("--core").arg(crate::update::program());
+    let quiet = |c: &mut std::process::Command| c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        .status().is_ok_and(|s| s.success());
+    quiet(&mut place) && quiet(std::process::Command::new("open").args(["-b", own::MAC_APP]))
+}
+
+/// Kalino put among a Linux desktop's applications where an install that ran no installer (uv's, pipx's) has it
+/// nowhere yet: the installer it carries makes the entry (KALINO_ENTRY) and says so, which is said here in the user's
+/// language; nothing where the entry is there already. A Mac's app is put in place by its agent (open_the_app).
+fn among_applications() {
+    if std::env::consts::OS != "linux" {
+        return;
+    }
+    let (Some(agent), Some(installer)) = (own::here().agent(), crate::update::installer(&crate::update::program()))
+    else {
+        return;
+    };
+    let Some(folder) = agent.parent() else { return };
+    let quiet = std::process::Stdio::null;
+    let made = std::process::Command::new("sh").arg(&installer).env("KALINO_ENTRY", folder)
+        .stdin(quiet()).stderr(quiet()).output()
+        .is_ok_and(|o| o.status.success() && !o.stdout.is_empty());
+    if made {
+        say(&tr("Kalino is among your applications: open it there", &[]));
+    }
+}
+
 pub fn start(asked: &Asked, engine: &dyn Engine) -> Result<i32, SettingsError> {
-    let trouble = own::problems();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if opens_the_app(&args, std::env::consts::OS, asked.by_app()) && open_the_app() {
+        say(&tr("Kalino is open in its window", &[]));
+        return Ok(0);
+    }
+    if !asked.by_app() {
+        among_applications();
+    }
+    let vars: std::collections::HashMap<String, String> = std::env::vars().collect();
+    let _following = asked.by_app().then(|| own::follow(&vars, Duration::from_secs_f64(PARENT_EVERY))).flatten();
+    let trouble = if asked.by_app() { Vec::new() } else { own::problems() };
     if !trouble.is_empty() {
         say(&trouble.join("\n"));
         return Ok(2);
     }
-    let _held = match hold_start() {
+    let mut held = match hold_start() {
         Ok(f) => f,
         Err(e) => {
             say(&not_held(&e));
             return Ok(2);
         }
     };
+    {
+        use std::io::Write;                       // which process holds it, for kalino stop
+        let _ = held.set_len(0).and_then(|_| writeln!(held, "{}", std::process::id()));
+    }
+    let _held = held;
     started(asked, engine)
 }
 
@@ -151,10 +287,10 @@ fn started(asked: &Asked, engine: &dyn Engine) -> Result<i32, SettingsError> {
     };
     let names = api_names(&providers_file())?;    // read now: a settings file that cannot be is said before anything
     if !asked.api.is_empty() && !names.contains(&asked.api) {
-        say(&tr("No provider is named {name}: one of {names}", &[("name", &asked.api), ("names", &names.join(", "))]));
+        say(&no_provider_line(&asked.api, &names));
         return Ok(2);
     }
-    if asked.no_mic && untyped(&asked.session.text) {
+    if asked.no_mic && untyped(&asked.session.text, asked.by_app()) {
         return Ok(2);
     }
     let missing = if asked.no_mic { String::new() } else { hearing::missing() };
@@ -164,11 +300,15 @@ fn started(asked: &Asked, engine: &dyn Engine) -> Result<i32, SettingsError> {
     }
     let out = if asked.out.is_empty() { new_run(&runs()) } else { PathBuf::from(&asked.out) };
     let _ = fs::create_dir_all(&out);
-    let agent = match own::Agent::new(&out.join("agent.log"), asked.port as u16, &places::agent_token()) {
-        Ok(a) => Arc::new(a.envs(&agent_vars(asked))),
-        Err(e) => {
-            say(&e.to_string());
-            return Ok(2);
+    let agent = if asked.by_app() {
+        Arc::new(own::Agent::at(&asked.agent, &asked.token_file(), &out.join(kalino_wire::folder::AGENT_LOG)))
+    } else {
+        match own::Agent::new(&out.join(kalino_wire::folder::AGENT_LOG), asked.port as u16, &asked.token_file()) {
+            Ok(a) => Arc::new(a.envs(&agent_vars(asked))),
+            Err(e) => {
+                say(&e.to_string());
+                return Ok(2);
+            }
         }
     };
     behind(asked, &key, &out, agent, engine)
@@ -180,21 +320,28 @@ fn agent_vars(asked: &Asked) -> Vec<(&'static str, &'static str)> {
     if asked.no_mic { vec![own::TYPED_ONLY] } else { Vec::new() }
 }
 
-/// The start once its agent is made: the agent comes up behind, and the ears load behind unless typing only (from the
-/// cache at once, their models fetched first once the agent says a microphone is there), both while the model is
-/// picked; then the session. However it ends, the agent is stopped and the ears let go.
+/// The start once its agent is made: the agent comes up behind (an app's is waited for), and the ears load behind
+/// unless typing only (from the cache at once, their models fetched first once the agent says a microphone is there),
+/// both while the model is picked; then the session. However it ends, the agent is stopped, the ears let go, and an
+/// app's window read no more.
 fn behind(asked: &Asked, key: &str, out: &Path, agent: Arc<own::Agent>, engine: &dyn Engine)
           -> Result<i32, SettingsError> {
     let starting = agent.clone();
-    let up = Behind::start("start-behind", move || starting.start());
+    let up = Behind::start("start-behind", move || starting.start().map_err(|why| if starting.app() {
+        tr("Kalino's agent at {url} does not answer: {error}", &[("url", &starting.url()), ("error", &why)])
+    } else {
+        why
+    }));
     let ears = (!asked.no_mic).then(|| Loading::start(asked.threads.max(1) as usize));
-    let code = with_agent(asked, key, out, &agent, &up, ears.as_ref(), engine);
+    let over = Arc::new(AtomicBool::new(false));
+    let code = with_agent(asked, key, out, &agent, &up, ears.as_ref(), &over, engine);
+    over.store(true, Ordering::SeqCst);
     agent.stop();
     up.finished(Duration::from_secs(30));        // one that came up after it was stopped: stopped now
     agent.stop();
-    up.release();
+    up.end();
     if let Some(ears) = ears {
-        ears.let_go();
+        ears.end();
     }
     code
 }
@@ -221,26 +368,129 @@ impl Loading {
         self.wanted.say(false);
         self.behind.let_go();
     }
+
+    /// Not wanted, as the start ends: let go, and their thread ended here where its work is over (Behind::end).
+    fn end(&self) {
+        self.wanted.say(false);
+        self.behind.end();
+    }
+
+    /// Wanted: their models are fetched now where the cache lacks them, the download shown in the agent's window as it
+    /// goes until the Shown given back goes.
+    fn wanted(&self, agent: &Arc<own::Agent>) -> Shown {
+        self.wanted.say(true);
+        Shown::start(agent.clone(), self.coming.clone())
+    }
+}
+
+/// The voice models fetched again where the cache lacks them, as the window asks once their download failed (retry),
+/// the download shown in the agent's window as at the start (Shown); Ok once they are all here.
+pub fn fetch_again(agent: &Arc<own::Agent>) -> Result<(), String> {
+    let coming = Arc::new(hearing::Coming::default());
+    let _shown = Shown::start(agent.clone(), coming.clone());
+    hearing::fetch_ears(&coming)
+}
+
+/// The window of the app that started kalino, read from now on (menu::read), until `over`: what is picked and set up
+/// there while the start goes on (the permissions, the voice models' download) is kept for the session, whose menu it
+/// becomes (Begun's window), and what is typed there is kept for its run. It fetches the voice models again when asked.
+/// None (and why, said) when the agent cannot be asked.
+fn window(agent: &Arc<own::Agent>, out: &Path, over: &Arc<AtomicBool>) -> Result<Option<Window>, SettingsError> {
+    let shots = out.join("shots");
+    let desk = match agent.key().and_then(|token| AgentDesktop::new(&agent.url(), &shots,
+                                                                    Reach { token, here: true, ..Reach::default() })) {
+        Ok(desk) => desk,
+        Err(e) => {
+            say(&e.to_string());
+            return Ok(None);
+        }
+    };
+    let _ = desk.health();                      // the routes it serves
+    let store = providers_file();
+    let fetching = agent.clone();
+    let menu = Providers::early(menu::served(&store, Box::new(|line: &str| say(line))), &store, &chatgpt::store(),
+                                Box::new(|line: &str| say(line)))?
+        .on(Arc::new(desk)).retry(Arc::new(move || fetch_again(&fetching)));
+    let window: Window = Arc::new(Mutex::new(menu));
+    menu::read(window.clone(), over.clone());
+    Ok(Some(window))
+}
+
+/// Seconds at least between two words to the agent's window on how far the voice models' download is.
+pub const SHOWN_EVERY: f64 = 0.5;
+
+/// The voice models' download shown in the agent's window as it goes (hearing's Coming::message), on a thread of its
+/// own: how far it is, at most every SHOWN_EVERY seconds while it runs and only when that changed, then once how it
+/// ended (done, or failed and why). Nothing while nothing has to come. Once this goes, an end not said yet is said, and
+/// the thread ends; the terminal's own lines on the download are the start's, as before.
+struct Shown {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Shown {
+    fn start(agent: Arc<own::Agent>, coming: Arc<hearing::Coming>) -> Shown {
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::Builder::new().name("download-shown".into()).spawn(move || {
+            let mut said = Value::Null;
+            let mut show = |ending: bool| -> bool {
+                let over = coming.ended();        // read first: the message then is that end, or the same
+                if let Some(now) = coming.message().filter(|now| *now != said && (over || !ending)) {
+                    let _ = agent.show(&now);     // one missed is no harm: the next carries all of it
+                    said = now;
+                }
+                over
+            };
+            while !show(false) {
+                if !matches!(stopped.recv_timeout(Duration::from_secs_f64(SHOWN_EVERY)),
+                             Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                    show(true);
+                    return;
+                }
+            }
+        }).ok();
+        Shown { stop: Some(stop), thread }
+    }
+}
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// The start once the agent is under way: the agent first, since what it finds missing is to be said before anything
 /// is asked; then the model; then the engine, with the agent and the model. With no microphone it goes on typed, as
 /// kalino --no-mic does, until the next start; the ears loading behind are let go, nothing of their models fetched.
+/// The voice models' download is shown in the agent's window too, until the ears are there or not (Shown). Started by
+/// an app, its window is read from here on (window), and the model is the one in use once the ears are there, as the
+/// window has it by then; in a terminal it is picked before, while they load.
+#[allow(clippy::too_many_arguments)]
 fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up: &Behind<()>, ears: Option<&Loading>,
-              engine: &dyn Engine) -> Result<i32, SettingsError> {
+              over: &Arc<AtomicBool>, engine: &dyn Engine) -> Result<i32, SettingsError> {
     let connecting = tr("Connecting to the screen, mouse and keyboard", &[]);
     if let Err(why) = up.wait(&|| connecting.clone(), &String::new, &Vec::new) {
         say(&why);
         return Ok(2);
     }
+    let window = if asked.by_app() {
+        let Some(window) = window(agent, out, over)? else { return Ok(2) };
+        Some(window)
+    } else {
+        None
+    };
     let mut ears = ears;
+    let mut shown = None;
     if let Some(loading) = ears {
         if agent.health().get("mic").is_some_and(py::truthy) {
-            loading.wanted.say(true);
+            shown = Some(loading.wanted(agent));
         } else {
             say(&tr(own::here().recorder, &[]));
             loading.let_go();
-            if untyped(&asked.session.text) {
+            if untyped(&asked.session.text, asked.by_app()) {
                 return Ok(2);
             }
             ears = None;
@@ -252,14 +502,67 @@ fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up:
         return Ok(2);
     }
     done(&tr("Connected to the screen, mouse and keyboard", &[]), Some(up.seconds()));
-    let chosen = if asked.names_a_model() { named(asked, key)? } else { usual(asked.settled)? };
-    let Some((kind, cfg)) = chosen else { return Ok(2) };
+    let picked = if asked.by_app() {
+        None
+    } else {
+        let Some(picked) = model(asked, key, agent, out)? else { return Ok(2) };
+        Some(picked)
+    };
+    let ears = match ears {
+        Some(loading) => {
+            let coming = &loading.coming;
+            let label = || if coming.now().is_none() { tr("Loading speech recognition", &[]) }
+                           else { tr("Getting the voice models (once)", &[]) };
+            let loaded = loading.behind.wait(&label, &|| hearing::far(coming.now()), &|| coming.news());
+            drop(shown);                            // how the download ended, said in the window first
+            match loaded {
+                Ok(ears) => {
+                    done(&tr("Speech recognition is ready, on this computer", &[]), Some(loading.behind.seconds()));
+                    Some(ears)
+                }
+                Err(why) => {                       // the session goes on typed, as with no microphone found
+                    say(&why);
+                    if untyped(&asked.session.text, asked.by_app()) {
+                        return Ok(2);
+                    }
+                    say(&tr(NO_EARS_NOW, &[]));
+                    voice = false;
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let picked = match picked {
+        Some(picked) => picked,
+        None => {
+            let Some(picked) = model(asked, key, agent, out)? else { return Ok(2) };
+            picked
+        }
+    };
+    let (kind, cfg, mut session) = picked;
+    if ears.is_some() {
+        session.mic = agent.url();
+        let dock: Vec<String> = agent.health().get("dock").and_then(Value::as_array).into_iter().flatten()
+            .map(py::str_of).collect();
+        session.hotwords = own::vocabulary(&dock);
+    }
+    Ok(engine.start(Begun { session, agent: agent.clone(), kind, cfg, voice, ears, window }))
+}
+
+/// The model the session begins with, and the session made for it on this agent: the one the command line names, else
+/// the one in use (usual), kept in use unless named for this time only. None (and why) where there is none to begin
+/// with and none can be picked later.
+fn model(asked: &Asked, key: &str, agent: &own::Agent, out: &Path)
+         -> Result<Option<(String, Cfg, Options)>, SettingsError> {
+    let chosen = if asked.names_a_model() { named(asked, key)? } else { usual(asked.settled, asked.by_app())? };
+    let Some((kind, cfg)) = chosen else { return Ok(None) };
     let store = providers_file();
     if !kind.is_empty() {
         let need = gaps(&kind, &cfg, &chatgpt::store(), &store)?;
         if !need.is_empty() {
             say(&choose::needs(&kind, &cfg, &need)?);
-            return Ok(2);
+            return Ok(None);
         }
     }
     if !kind.is_empty() && asked.names_a_model() {     // this time only: what kalino starts with stays as it is
@@ -271,7 +574,7 @@ fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up:
     let reach = agent.reach();
     let mut session = Options { computer: reach.computer, computer_token_file: reach.token_file.display().to_string(),
                                 here: reach.here, out: out.display().to_string(), pick_model: kind.is_empty(),
-                                ..asked.session.clone() };
+                                window: asked.by_app(), ..asked.session.clone() };
     if !kind.is_empty() {
         session.model = model_arg(&kind, &cfg, &store)?;
         session.key = value(&cfg, "key");
@@ -283,34 +586,7 @@ fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up:
             session.spend_cap = cap_of(&value(&cfg, "cap")).unwrap_or(0.0);
         }
     }
-    let ears = match ears {
-        Some(loading) => {
-            let coming = &loading.coming;
-            let label = || if coming.now().is_none() { tr("Loading speech recognition", &[]) }
-                           else { tr("Getting the voice models (once)", &[]) };
-            match loading.behind.wait(&label, &|| hearing::far(coming.now()), &|| coming.news()) {
-                Ok(ears) => {
-                    done(&tr("Speech recognition is ready, on this computer", &[]), Some(loading.behind.seconds()));
-                    session.mic = agent.url();
-                    let dock: Vec<String> = agent.health().get("dock").and_then(Value::as_array).into_iter().flatten()
-                        .map(py::str_of).collect();
-                    session.hotwords = own::vocabulary(&dock);
-                    Some(ears)
-                }
-                Err(why) => {                       // the session goes on typed, as with no microphone found
-                    say(&why);
-                    if untyped(&asked.session.text) {
-                        return Ok(2);
-                    }
-                    say(&tr(NO_EARS_NOW, &[]));
-                    voice = false;
-                    None
-                }
-            }
-        }
-        None => None,
-    };
-    Ok(engine.start(Begun { session, agent: agent.clone(), kind, cfg, voice, ears }))
+    Ok(Some((kind, cfg, session)))
 }
 
 /// What the start says when the ears it wanted did not come (their models not fetched, offline, or not loaded): the
@@ -319,19 +595,25 @@ fn with_agent(asked: &Asked, key: &str, out: &Path, agent: &Arc<own::Agent>, up:
 const NO_EARS_NOW: &str = "Speech recognition is not here this time: type what to do for now.";
 
 /// Whether a start that only reads what is typed has nothing to read: off a terminal, with nothing put after the
-/// command (`text`; said so).
-pub fn untyped(text: &str) -> bool {
-    if !text.is_empty() || screen::input_tty() {
+/// command (`text`; said so), and no window of an app's to type in (`window`: an app started it).
+pub fn untyped(text: &str, window: bool) -> bool {
+    if !text.is_empty() || window || screen::input_tty() {
         return false;
     }
     say(&tr("Typing only: put what to do after it: kalino --no-mic \"open the calculator\"", &[]));
     true
 }
 
+/// Whether the start may ask the user something in the terminal: its input and its output are both one. An app that
+/// starts kalino gives it neither, and nothing is asked: what is missing is picked in its window.
+pub fn asks_here() -> bool {
+    screen::input_tty() && screen::tty()
+}
+
 /// The model the command line names, over its kept settings; None (and why) when that is not one to use.
 fn named(asked: &Asked, key: &str) -> Chosen {
     if !asked.api.is_empty() {                  // an API: its key kept, else its environment's, else asked for
-        return choose::api(&asked.api, &asked.model, screen::input_tty(), false);
+        return choose::api(&asked.api, &asked.model, asks_here(), false);
     }
     let url = if asked.model_url.is_empty() { String::new() } else { choose::address(&asked.model_url) };
     let store = providers_file();
@@ -354,12 +636,13 @@ fn named(asked: &Asked, key: &str) -> Chosen {
     Ok(chosen)
 }
 
-/// The model kalino starts with: the one in use (said, unless `quiet`), else one picked here (else, off a terminal, a
-/// server found on this computer). Kind "" when none is and the agent's menu can pick one later; None when it cannot.
-fn usual(quiet: bool) -> Chosen {
+/// The model kalino starts with: the one in use (said, unless `quiet`), else one picked here (else, where nothing is
+/// asked, a server found on this computer). Kind "" when none is and the agent's menu, or the `window` of the app that
+/// started kalino, can pick one later; None when neither can.
+fn usual(quiet: bool, window: bool) -> Chosen {
     let store = providers_file();
     for said in defined(&store)?.1 {
-        say(&tr("Left out of {file}: {why}", &[("file", &store.display().to_string()), ("why", &said)]));
+        say(&left_out_line(&store, &said));
     }
     let mut chosen = in_use(&store, &chatgpt::store())?;
     if let Some((kind, cfg)) = chosen.clone().filter(|(kind, _)| kind == "server") {
@@ -375,11 +658,11 @@ fn usual(quiet: bool) -> Chosen {
         }
         return Ok(chosen);
     }
-    let (terminal, menu) = (screen::input_tty(), own::here().menu);
+    let (terminal, menu) = (asks_here(), own::here().menu);
     let chosen = if terminal { choose::setup()? } else { choose::local_server(None, "") };
     if let Some((kind, cfg)) = &chosen {
         done(&tr("Model: {name}, remembered (kalino login changes it)", &[("name", &name(kind, cfg, &store)?)]), None);
-    } else if !menu.is_empty() {
+    } else if !menu.is_empty() || window {
         return Ok(Some((String::new(), Cfg::new())));
     } else if terminal {
         say(&tr("Nothing picked", &[]));
@@ -391,7 +674,8 @@ fn usual(quiet: bool) -> Chosen {
 
 /// Waits while the user grants what the system asks them for (a Mac's four): looked at every second by a new process
 /// of the agent, as a running one never sees some of them granted, and each ticked once it is there. Then the agent
-/// is started anew, so that it begins with them all. Why it stopped, when the agent was quit meanwhile.
+/// is started anew, so that it begins with them all. Why it stopped, when the agent was quit meanwhile. An app's agent
+/// is asked itself (own::Agent::granted), and its app starts it anew when it has to.
 fn permitted(agent: &own::Agent, voice: bool) -> Result<(), String> {
     if lacks(&agent.health(), voice).is_empty() {
         return Ok(());
@@ -431,7 +715,7 @@ fn permitted(agent: &own::Agent, voice: bool) -> Result<(), String> {
             tr("If asked to quit the terminal, choose Later. This goes on by itself.", &[])
         }, 1.0);
         if quit {
-            return Err(tr("Kalino was quit from its menu; stopped.", &[]));
+            return Err(quit_line());
         }
         agent.again()?;
     }
@@ -439,14 +723,24 @@ fn permitted(agent: &own::Agent, voice: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// How a model is picked once Kalino runs, as the user is told it: in the window's settings when an app started kalino
+/// (`window`); else in the agent's menu, as the system says it (its row's pick).
+pub fn how_to_pick(system: &own::System, window: bool) -> &'static str {
+    if window { WINDOW_PICK } else { system.pick }
+}
+
+/// How a model is picked in the window of the app that started kalino.
+pub const WINDOW_PICK: &str = "open Settings in Kalino's window, then pick a model";
+
 /// The last lines before the session, for the engine to say once speech recognition is ready: what to do now, where
-/// what is heard and seen goes, what it may cost, and how to stop it. `hears`: the agent listens from the start.
-pub fn ready(kind: &str, cfg: &Cfg, voice: bool, hears: bool, text: &str) -> Result<(), SettingsError> {
+/// what is heard and seen goes, what it may cost, and how to stop it. `hears`: the agent listens from the start;
+/// `window`: an app started kalino, whose window is where a model is picked.
+pub fn ready(kind: &str, cfg: &Cfg, voice: bool, hears: bool, text: &str, window: bool) -> Result<(), SettingsError> {
     let (store, system) = (providers_file(), own::here());
     let hears = voice && hears;
     screen::print("");
     if kind.is_empty() {
-        say(&tr("No model yet: {how}.", &[("how", &tr(system.pick, &[]))]));
+        say(&tr("No model yet: {how}.", &[("how", &tr(how_to_pick(system, window), &[]))]));
     }
     say(&if voice && !hears {
         tr("Ready. {wake}", &[("wake", &tr(system.wake, &[]))])
@@ -469,7 +763,7 @@ pub fn ready(kind: &str, cfg: &Cfg, voice: bool, hears: bool, text: &str) -> Res
         if capped(kind, &store)? {
             let cap = cap_of(&value(cfg, "cap")).unwrap_or(0.0);
             let prices = provider(kind, &store)?.and_then(|b| b.prices);
-            let spent = Ledger::new(places::data().join("spend").join(format!("{kind}.json")), cap, prices).spent()
+            let spent = Ledger::new(places::spend_in(&places::kalino(), kind), cap, prices).spent()
                 .unwrap_or(0.0);
             note(&tr("Spending: ${spent} of at most ${cap} (kalino login {kind} --cap 10 changes it).",
                      &[("cap", &general(cap)), ("spent", &format!("{spent:.2}")), ("kind", kind)]));
@@ -511,7 +805,7 @@ pub fn general(x: f64) -> String {
 /// of its log; the code kalino then ends with.
 pub fn agent_gone(code: i32, log: &str) -> i32 {
     if code == 0 {
-        say(&tr("Kalino was quit from its menu; stopped.", &[]));
+        say(&quit_line());
         return 0;
     }
     let said: String = log.chars().rev().take(1500).collect::<Vec<_>>().into_iter().rev().collect();
@@ -527,11 +821,15 @@ pub fn agent_gone(code: i32, log: &str) -> i32 {
 /// A new session's folder under runs, it and they readable by the user alone. What was said, typed and seen in the
 /// ones before does not stay for good: their screenshots go but for the latest KEEP_SHOTS - 1 (one is written for
 /// every step), and after KEEP_DAYS all of it. Called with this desktop held, so no session under way loses its own.
+/// Only the sessions' own folders (named as NAMED names them) are touched: runs may be a folder of the user's (the
+/// setting records), whose other folders stay as they are, and which keeps its own permissions unless made here.
 pub fn new_run(runs: &Path) -> PathBuf {
-    let _ = fs::create_dir_all(runs);
-    private(runs);
+    if !runs.exists() {
+        let _ = fs::create_dir_all(runs);
+        private(runs);
+    }
     let mut older: Vec<PathBuf> = fs::read_dir(runs).into_iter().flatten().flatten().map(|e| e.path())
-        .filter(|p| p.is_dir() && !p.is_symlink()).collect();
+        .filter(|p| p.is_dir() && !p.is_symlink() && began(p).is_some()).collect();
     older.sort();
     for d in &older {
         private(d);
@@ -579,6 +877,8 @@ pub struct Behind<T> {
     began: Instant,
     state: Outcome<T>,
     release: std::sync::mpsc::Sender<()>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    worked: Arc<AtomicBool>,                // its work is over, what it gave kept or let go
 }
 
 /// What a Behind holds once what it gave was taken, or let go.
@@ -591,8 +891,11 @@ impl<T: Send + 'static> Behind<T> {
         let state: Outcome<T> = Arc::new((Mutex::new(None), Condvar::new()));
         let (release, held) = std::sync::mpsc::channel::<()>();
         let shared = state.clone();
-        std::thread::Builder::new().name(name.into()).spawn(move || {
+        let worked = Arc::new(AtomicBool::new(false));
+        let over = worked.clone();
+        let thread = std::thread::Builder::new().name(name.into()).spawn(move || {
             let got = work();
+            over.store(true, Ordering::SeqCst);
             let (lock, cv) = &*shared;
             let mut ended = lock.lock().unwrap_or_else(|e| e.into_inner());
             match *ended {
@@ -603,7 +906,7 @@ impl<T: Send + 'static> Behind<T> {
             cv.notify_all();
             let _ = held.recv();                 // until what it started is stopped
         }).expect("a thread for the work behind");
-        Behind { began: Instant::now(), state, release }
+        Behind { began: Instant::now(), state, release, thread: Mutex::new(Some(thread)), worked }
     }
 
     fn is_finished(&self) -> bool {
@@ -650,5 +953,18 @@ impl<T: Send + 'static> Behind<T> {
     /// Lets the thread end, once what it started is stopped.
     pub fn release(&self) {
         let _ = self.release.send(());
+    }
+
+    /// Let go and its thread released, as the start ends: where its work is over, the thread ended here (it ends at
+    /// once), so that nothing of it runs on once the start is over; work still under way (a download) is not waited
+    /// for, and its thread ends when that is done.
+    pub fn end(&self) {
+        self.let_go();
+        if self.worked.load(Ordering::SeqCst) {
+            let thread = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(thread) = thread {
+                let _ = thread.join();
+            }
+        }
     }
 }

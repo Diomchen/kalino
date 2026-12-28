@@ -9,11 +9,12 @@
 
 use crate::drive::{done, failed, unbase64, Desktop, Notes, Outcome, Trouble};
 use crate::link::Link;
-use kalino_agent_core::wire::{self, Json};
 use kalino_base::frames::picture_size;
 use kalino_base::protocol::{element_path, esc_counts, hand_counts, step_parts, Action, Element, Num, Observation, Rect,
                             Screen, Window};
 use kalino_base::{json as pyjson, keys, py};
+use kalino_wire::route;
+use kalino_wire::wire::{self, Json};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -250,9 +251,13 @@ impl OSWorldDesktop {
     }
 
     /// A GET to the guest's agent (a POST when there is a body): its answer.
-    fn ask_agent(&self, path: &str, body: Option<&Value>, within: Duration) -> Result<Json, Trouble> {
+    /// The resident agent's answer on one of its routes (the agents' route), with its query ("" for none).
+    fn ask_agent(&self, on: &'static str, query: &str, body: Option<&Value>, within: Duration)
+                 -> Result<Json, Trouble> {
         let agent = self.agent.as_ref().ok_or_else(|| Trouble::Answer("no agent in the guest".into()))?;
-        Ok(agent.once(if body.is_some() { "POST" } else { "GET" }, path, body, within)?.json()?)
+        let (method, path) = route::parts(on);
+        let path = if query.is_empty() { path.to_string() } else { format!("{path}?{query}") };
+        Ok(agent.once(method, &path, body, within)?.json()?)
     }
 
     fn post(&self, path: &str, body: &Value) -> Result<Json, Trouble> {
@@ -311,7 +316,7 @@ impl OSWorldDesktop {
         let front = windows.iter().find(|w| w.id == focused).map_or(String::new(), |w| w.app.clone());
         windows.sort_by_key(|w| w.id != focused);
         Ok(Observation { obs_id: obs_id.into(), t: Num::Float(t), clock: clock.trim().into(), tz: tz.trim().into(),
-                         frontmost: front, focused, windows, elements: vec![],
+                         frontmost: front, focused, windows, elements: vec![], elements_partial: false,
                          screen: Screen { width: Num::Float(w), height: Num::Float(h), scale: Num::Float(1.0),
                                           origin: "top-left".into() },
                          image: path.display().to_string() })
@@ -321,7 +326,7 @@ impl OSWorldDesktop {
         let mut body = json!({"code": code}).as_object().cloned().unwrap_or_default();
         let waited = !how.is_empty();
         body.extend(how);
-        let d = self.ask_agent("/run", Some(&Value::Object(body)), self.timeout)?;
+        let d = self.ask_agent(route::RUN, "", Some(&Value::Object(body)), self.timeout)?;
         if !d.get("ok").map_or(false, py::truthy) {
             return Ok(failed(&d.get("error").map_or(String::new(), py::str_of)));
         }
@@ -364,8 +369,7 @@ impl Desktop for OSWorldDesktop {
             if self.width > 0 {
                 how.push(format!("width={}", self.width));
             }
-            let path = if how.is_empty() { "/observe".to_string() } else { format!("/observe?{}", how.join("&")) };
-            return self.reading(obs_id, t, &self.ask_agent(&path, None, self.timeout)?);
+            return self.reading(obs_id, t, &self.ask_agent(route::OBSERVE, &how.join("&"), None, self.timeout)?);
         }
         let png = self.screenshot()?;
         let out = self.shell("xprop -root _NET_ACTIVE_WINDOW; echo ---; wmctrl -lxG; echo ---; date -Iseconds; \
@@ -393,7 +397,7 @@ impl Desktop for OSWorldDesktop {
 
     fn focused(&self) -> Result<(String, String), Trouble> {
         if self.agent.is_some() {
-            let d = self.ask_agent("/focus", None, self.timeout)?;
+            let d = self.ask_agent(route::FOCUS, "", None, self.timeout)?;
             let w = d.get("window").ok_or_else(|| Trouble::Answer("a focus without its window".into()))?;
             let app = d.get("app").and_then(Value::as_str).unwrap_or("").to_string();
             return Ok((hex(&if py::truthy(w) { py::str_of(w) } else { "0".into() }), app));
@@ -462,7 +466,7 @@ impl Desktop for OSWorldDesktop {
         if self.width > 0 {
             body["width"] = json!(self.width);
         }
-        let d = self.ask_agent("/run", Some(&body), self.timeout)?;
+        let d = self.ask_agent(route::RUN, "", Some(&body), self.timeout)?;
         if !d.get("ok").map_or(false, py::truthy) {
             return Ok((failed(&d.get("error").map_or(String::new(), py::str_of)), None));
         }
@@ -474,7 +478,7 @@ impl Desktop for OSWorldDesktop {
 
     /// Once the screen has come to rest after the last look: whether it moved on from what the look showed.
     fn settled(&self) -> Result<bool, Trouble> {
-        let d = self.ask_agent("/settled", None, self.timeout)?;
+        let d = self.ask_agent(route::SETTLED, "", None, self.timeout)?;
         let rest: Json = ["moved", "waited", "changed", "grabs"].iter()
             .map(|k| (k.to_string(), d.get(*k).cloned().unwrap_or(Value::Null))).collect();
         self.rests.note(&rest);
@@ -487,7 +491,7 @@ impl Desktop for OSWorldDesktop {
         if self.agent.is_none() {
             return Ok(Vec::new());
         }
-        let d = self.ask_agent(&format!("/element?x={}&y={}", x as i64, y as i64), None, LOOKUP_WITHIN)?;
+        let d = self.ask_agent(route::ELEMENT, &format!("x={}&y={}", x as i64, y as i64), None, LOOKUP_WITHIN)?;
         self.lookups.lock().unwrap().push(d.get("ms").cloned().unwrap_or(Value::Null));
         element_path(&d).map_err(Trouble::Answer)
     }
@@ -499,7 +503,7 @@ impl Desktop for OSWorldDesktop {
         if self.agent.is_none() {
             return Ok(None);
         }
-        let d = self.ask_agent(&format!("/user?after={after}"), None, HAND_WITHIN)?;
+        let d = self.ask_agent(route::USER, &format!("after={after}"), None, HAND_WITHIN)?;
         Ok(Some(hand_counts(&d).map_err(Trouble::Answer)?))
     }
 
@@ -511,7 +515,7 @@ impl Desktop for OSWorldDesktop {
         if self.agent.is_none() {
             return Ok(None);
         }
-        let d = self.ask_agent(&format!("/esc?after={after}"), None, HAND_WITHIN)?;
+        let d = self.ask_agent(route::ESC, &format!("after={after}"), None, HAND_WITHIN)?;
         esc_counts(&d).map_err(Trouble::Answer)
     }
 

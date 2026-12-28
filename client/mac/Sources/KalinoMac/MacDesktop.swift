@@ -17,12 +17,17 @@ public final class MacDesktop: Desktop {
     private var menuBar: MenuBar?
     private lazy var bar = Bar(windows: windowsReader)
     private var hiding: NSKeyValueObservation?         // an app in front hiding the menu bar, or showing it again
-    private let chat = ChatPanel()
+    private let chat = WebPanel.made()                 // the window, when its page is there
+    private var runner: App.Runner?                    // the app's core, and the install from its package first
 
     /// The kinds that put the pointer somewhere on the screen.
     static let pointing: Set<String> = ["click", "move", "drag", "scroll", "mouse_down", "mouse_up", "seq"]
+    /// The kinds that may name a control (its ref, from the list beside the last screenshot) in place of a point.
+    static let onControls: Set<String> = ["click", "type"]
 
-    public init() {}
+    public init() {
+        windowsReader.page = chat?.place
+    }
 
     public var redraws: Redraws? {
         capture.redraws
@@ -44,7 +49,10 @@ public final class MacDesktop: Desktop {
             throw AgentError.unable("Accessibility is not allowed for this app, so it cannot click or type")
         }
         if MacDesktop.pointing.contains(a.kind) {
-            chat.standAside()                              // the panel is not in the picture: nor in the way
+            chat?.standAside()                             // the window is not in the picture: nor in the way
+        }
+        if !a.target.isEmpty, MacDesktop.onControls.contains(a.kind) {
+            return try onControl(a)                        // by the ref: its x and y are the core's, for its overlay
         }
         let at = a.point.map { CGPoint(x: $0.x, y: $0.y) }
         let hold = Keys.combo(a.string("hold") ?? "").modifiers
@@ -89,6 +97,37 @@ public final class MacDesktop: Desktop {
         }
     }
 
+    /// A click or typing on the control `a.target` names: a click at its middle as it is now, where a click reaches it
+    /// (Windows.reach); else a single left click presses it (AXPress), and typing gives it the keyboard first (its
+    /// focus, else a click on it).
+    private func onControl(_ a: Action) throws {
+        let at = try windowsReader.reach(a.target)
+        let button = a.string("button") ?? "left", count = a.int("count") ?? 1
+        let hold = Keys.combo(a.string("hold") ?? "").modifiers
+        let click = { (p: CGPoint) in
+            self.windowsReader.bringForward(at: p)
+            self.input.click(at: p, button: button, count: count, hold: hold)
+        }
+        if a.kind == "type" {
+            if try !windowsReader.focus(a.target) {
+                guard let at else {
+                    throw AgentError.unable("\(a.target) does not take the keyboard, and a click cannot reach it")
+                }
+                chat?.standAside()
+                windowsReader.bringForward(at: at)
+                input.click(at: at, button: "left", count: 1, hold: [])
+            }
+            return try input.type(a.string("text") ?? "")
+        }
+        if let at {
+            click(at)
+        } else if button == "left" && count == 1 && hold.isEmpty {
+            try windowsReader.press(a.target)
+        } else {
+            throw AgentError.unable("a click cannot reach \(a.target): it is covered, scrolled away or off the screen")
+        }
+    }
+
     public func composed(_ frame: Frame, width: Int) throws -> Frame {
         try Picture.composed(frame, width: width, screenWidth: screen().width)
     }
@@ -105,7 +144,7 @@ public final class MacDesktop: Desktop {
         windowsReader.focus()
     }
 
-    public func elements() -> [[String: Any]] {
+    public func elements() -> [String: Any] {
         windowsReader.elements()
     }
 
@@ -192,17 +231,119 @@ public final class MacDesktop: Desktop {
         return (table["CFBundleDisplayName"] ?? table["CFBundleName"]) as? String ?? plain
     }
 
+    /// A message from the core: each of protocol/'s to the window's page; how the run stands and the words heard to the
+    /// overlay too, and what is none of them (an empty one clears it) to the overlay alone. A line of the conversation,
+    /// the providers' status and a download are the page's alone; Kalino's settings the menu bar's too (its keys, and
+    /// whether the user is heard all the time).
     public func show(_ what: [String: Any]) {
-        if let line = what["chat"] as? [String: Any] {
-            DispatchQueue.main.async { [chat] in chat.add(line) }
+        let kind = Bridge.kind(of: what)
+        if kind != nil {
+            chat?.take(what)
+        }
+        switch kind {
+        case .config:
+            DispatchQueue.main.async { [weak self] in self?.menuBar?.took(what) }
+        case .chat, .providers, .download:
+            return
+        case .state, .caption, nil:
+            overlay.show(what)
+            renewBar()                                     // the line shows at once, and moves if the bar has changed
+        }
+    }
+
+    /// Kalino.app put in place by this install's agent at its start in a terminal, run by the core that started it,
+    /// when the app there is missing or earlier (Placing), and said in the conversation and on the agent's output: an
+    /// update by an older installer, or by uv or pipx, leaves it to here. Not by the app itself (`unless`), nor by an
+    /// agent built here (AppBundle.installed). Off the main thread.
+    private func placeTheApp(unless app: Bool) {
+        let env = ProcessInfo.processInfo.environment
+        guard !app, let parent = pid_t(env[Child.parent] ?? ""), let core = Placing.program(of: parent),
+              URL(fileURLWithPath: core).lastPathComponent == "kalino",
+              let me = Bundle.main.executablePath.map({ URL(fileURLWithPath: $0).resolvingSymlinksInPath().path }),
+              AppBundle.installed(agent: me) else {
             return
         }
-        if let providers = what["providers"] as? [String: Any] {     // the model providers, for the menu
-            DispatchQueue.main.async { [weak self] in self?.menuBar?.providers(providers) }
+        DispatchQueue.global(qos: .utility).async { [chat] in
+            do {
+                if let line = try Placing.place(agent: me, core: core) {
+                    print(line)
+                    fflush(stdout)
+                    DispatchQueue.main.async { chat?.add(["who": "note", "text": line, "tone": "ok"]) }
+                }
+            } catch {
+                print("Kalino.app was not put in place: \(error)")
+                fflush(stdout)
+            }
+        }
+    }
+
+    /// The app's core, run once there is one (App.Runner: `told` each time how it stands changes): the core it finds
+    /// when that is of the app's version or later; else the disk image's app, opened where it is to live, installs
+    /// Kalino from the package it carries first, then runs the core it put in place; and so it does when one of its own
+    /// version refuses how the app starts it (an earlier build of that version). The app records where it lives
+    /// (Placed), so a later version replaces it there and no second app is made; and it follows a later core (follow).
+    private func startTheCore(_ start: App.Start, told: @escaping () -> Void, quit: @escaping () -> Void) {
+        let me = Bundle.main.executablePath ?? CommandLine.arguments[0]
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        let bundle = Bundle.main.bundleURL
+        let away = bundle.path.contains("/AppTranslocation/")
+            || (try? bundle.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) == true
+        if bundle.pathExtension == "app", !away, !AppBundle.installed(agent: me) {
+            let env = start.environment
+            try? Placed(app: bundle.path, core: Placed.read(home: home, environment: env)?.core ?? "")
+                .write(home: home, environment: env)
+        }
+        let mine = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        let r = App.Runner(start: start, program: me, home: home, app: bundle.pathExtension == "app" ? bundle : nil,
+                           version: mine, away: away,
+                           temp: fm.temporaryDirectory.appendingPathComponent("kalino-install-\(UUID().uuidString)"))
+        r.told = told
+        r.running = { [weak self] core in DispatchQueue.main.async { self?.follow(core, quit: quit) } }
+        runner = r
+        DispatchQueue.global(qos: .userInitiated).async { r.begin() }      // it asks the core its version first
+    }
+
+    /// The app's core is of a later version than the app (an update by uv, pipx or an older installer leaves the app
+    /// as it was): that version's agent puts its app in place (kalino-agent --place-app), and the app opens again as
+    /// it, where it lives, the core stopped first (`quit`). Off the main thread.
+    private func follow(_ core: Child, quit: @escaping () -> Void) {
+        guard let mine = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else {
             return
         }
-        overlay.show(what)
-        renewBar()                                         // the line shows at once, and moves if the bar has changed
+        DispatchQueue.global(qos: .utility).async {
+            let runnable = { (path: String) in FileManager.default.isExecutableFile(atPath: path) }
+            guard let theirs = App.version(of: core.program), AppBundle.later(theirs, than: mine),
+                  let agent = App.agents(of: core.program).first(where: runnable) else {
+                return
+            }
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: agent)
+            p.arguments = ["--place-app", "--core", core.program]
+            p.standardInput = FileHandle.nullDevice
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            guard (try? p.run()) != nil else {
+                return
+            }
+            let deadline = Date().addingTimeInterval(60)
+            while p.isRunning && Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            guard !p.isRunning, p.terminationStatus == 0 else {
+                return
+            }
+            DispatchQueue.main.async {
+                let again = NSWorkspace.OpenConfiguration()
+                again.createsNewApplicationInstance = true
+                core.stop()
+                let home = FileManager.default.homeDirectoryForCurrentUser.path
+                let lives = Placed.read(home: home, environment: ProcessInfo.processInfo.environment)?.app
+                    ?? Bundle.main.bundlePath
+                NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: lives), configuration: again) { _, _ in }
+                quit()
+            }
+        }
     }
 
     /// A page in the user's browser (a sign-in the core started); false when the Mac would not open it.
@@ -227,15 +368,39 @@ public final class MacDesktop: Desktop {
         { take in try SystemAudio().stream(take) }
     }
 
-    /// Serve, and run AppKit's loop on the main thread for the overlay and the watch on the user's hand. Never
-    /// returns.
-    public func run(agent: Agent, server: HTTPServer) -> Never {
+    private var opened: Opened?
+
+    /// Serve, and run AppKit's loop on the main thread for the overlay and the watch on the user's hand; as the app
+    /// (`start`), with its window shown and its core run (startTheCore), stopped before the app quits. Never returns.
+    public func run(agent: Agent, server: HTTPServer, app start: App.Start? = nil) -> Never {
         server.start()
+        Recordings.stopOnEveryEnd()                     // the screen's and the sound's recordings end before it does
         let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)                // no Dock icon, no menu bar
+        // As the app the user opened: in the Dock, with its menu, and opened again its window shows. Started by kalino
+        // in a terminal: the menu bar's icon alone.
+        app.setActivationPolicy(start == nil ? .accessory : .regular)
         overlay.setUp()
-        chat.setUp()
-        let m = MenuBar(agent: agent, overlay: overlay, chat: chat)
+        let web = chat
+        web?.inbox = agent.inbox
+        web?.setUp()
+        let m = MenuBar(agent: agent, overlay: overlay, chat: web)
+        web?.app = { [weak m, weak web] kind, event in
+            let on = event["on"] as? Bool ?? false
+            switch kind {
+            case .stop:
+                m?.stop()
+            case .quit:
+                m?.quit()
+            case .listen:
+                m?.listen(on)
+            case .drag:
+                web?.drag()
+            case .permissions:
+                Permissions.open(event["open"] as? String ?? "")
+            case .hide, .minimize, .layout, .folder:   // the window's own
+                break
+            }
+        }
         bar.icon = { [weak m] in m?.window }
         bar.changed = { [overlay, capture, weak m] now in
             (capture.redraws.quiet, capture.redraws.own) = (now.strip, now.icon)
@@ -246,10 +411,36 @@ public final class MacDesktop: Desktop {
         m.setUp()
         menuBar = m
         bar.stirred()
-        agent.onChange = { [weak m] in m?.refresh() }
+        agent.onChange = { [weak m, weak web] in
+            m?.refresh()
+            DispatchQueue.main.async { web?.tellStanding() }
+        }
+        web?.standing = { [weak self, weak m, agent] in
+            Bridge.standing(missing: Permissions.missing(Permissions.state()), ear: agent.ear, keys: m?.keyNames ?? "",
+                            core: start == nil ? nil : self?.runner?.standing ?? (false, []))
+        }
+        m.keysChanged = { [weak web] in web?.tellStanding() }
+        m.languageChanged = { [weak web, weak m, weak self] in       // the page, the menu and the app's menu in it
+            web?.relanguage()
+            if let m, self?.opened != nil {
+                NSApp.mainMenu = Opened.menu(bar: m)
+            }
+        }
+        web?.tellStanding()
+        placeTheApp(unless: start != nil)
+        if let start {
+            m.beforeQuit = { [weak self] in self?.runner?.stop() }
+            let opened = Opened(reopen: { [weak web] in web?.show(true) }, quitting: { [weak self] in self?.runner?.stop() })
+            app.delegate = opened
+            self.opened = opened                           // the app holds its delegate weakly
+            app.mainMenu = Opened.menu(bar: m)
+            web?.show(true)                                // opened by the user: its window, at once
+            startTheCore(start, told: { [weak web] in DispatchQueue.main.async { web?.tellStanding() } },
+                         quit: { [weak m] in m?.quit() })
+        }
         let w = Watch(agent: agent, input: input)
         w.menuBar = m
-        w.chat = chat
+        w.chat = web
         w.start()
         watch = w
         m.watching(keys: w.keys)
@@ -267,16 +458,51 @@ public final class MacDesktop: Desktop {
                 bar.stirred()
             }
         }
-        // the system asks the user (once for each); not for the microphone in a typed session (Needed)
+        // the system asks the user (once for each); not for the microphone in a typed session (Needed). The app's
+        // window asks for each in its first start's guide.
         let asked = Needed.asked(missing: Permissions.missing(Permissions.state()),
                                  heard: Needed.heard(ProcessInfo.processInfo.environment))
-        if !asked.isEmpty {
+        if !asked.isEmpty && start == nil {
             print("missing permissions: \(asked.joined(separator: ", ")) (kalino-agent --check names them)")
             fflush(stdout)
             Permissions.request(asked)
         }
         app.run()
         exit(0)
+    }
+}
+/// The app's side of AppKit, where the user opened Kalino as an app (in the Dock): opened again (its Dock icon, or
+/// Kalino.app from Applications while it runs) its window shows; quit (the Dock icon's menu, the app's menu, ⌘Q) its
+/// core is stopped first.
+final class Opened: NSObject, NSApplicationDelegate {
+    private let reopen: () -> Void
+    private let quitting: () -> Void
+
+    init(reopen: @escaping () -> Void, quitting: @escaping () -> Void) {
+        self.reopen = reopen
+        self.quitting = quitting
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        reopen()
+        return false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        quitting()
+    }
+
+    /// The app's menu at the top of the screen while it is in front: the window's settings, and quitting it.
+    static func menu(bar: MenuBar) -> NSMenu {
+        let main = NSMenu(), item = NSMenuItem(), app = NSMenu()
+        main.addItem(item)
+        item.submenu = app
+        let settings = app.addItem(withTitle: Lang.tr("Settings…"), action: #selector(MenuBar.openSettings), keyEquivalent: ",")
+        settings.target = bar
+        app.addItem(.separator())
+        let quit = app.addItem(withTitle: Lang.tr("Quit Kalino"), action: #selector(MenuBar.quit), keyEquivalent: "q")
+        quit.target = bar
+        return main
     }
 }
 #endif

@@ -3,9 +3,9 @@
 //! that does not do a thing answers it the way the core takes as "nothing here": no controls, no hand, no inbox.
 
 use crate::link::Fault;
-use kalino_agent_core::wire::Json;
 use kalino_base::exceptions::Exception;
 use kalino_base::protocol::{Action, Element, Observation, Show};
+use kalino_wire::wire::Json;
 use serde_json::Value;
 use std::fmt;
 use std::sync::Mutex;
@@ -86,6 +86,20 @@ impl From<std::io::Error> for Trouble {
 /// How an action went: "done" and nothing to say, or "failed" and why.
 pub type Outcome = (String, String);
 
+/// What an action's outcome says when the control its target named is one the agent no longer knows: nothing was done,
+/// and the step may go again without the target (the agent's `stale`).
+pub use kalino_wire::wire::STALE;
+
+/// The front window's controls as the agent reads them now, with no picture: what it read, whether its cap or its
+/// time cut the reading short, and the window and app in front.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Controls {
+    pub elements: Vec<Element>,
+    pub partial: bool,
+    pub focused: String,
+    pub frontmost: String,
+}
+
 pub fn done() -> Outcome {
     ("done".into(), String::new())
 }
@@ -98,7 +112,7 @@ pub fn failed(why: &str) -> Outcome {
 
 /// The methods a desktop may have beyond observe, focused_id and execute, by name.
 pub const EXTRAS: &[&str] = &["execute_look", "settled", "elements_at", "near", "user_hand", "user_escapes", "show",
-    "chat", "subtitle", "voice", "listen", "hears", "inbox", "providers", "sign_in"];
+    "chat", "subtitle", "voice", "listen", "hears", "inbox", "providers", "sign_in", "elements"];
 
 pub trait Desktop: Send + Sync {
     fn observe(&self, obs_id: &str, t: f64) -> Result<Observation, Trouble>;
@@ -139,8 +153,15 @@ pub trait Desktop: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// The front window's controls as read now, with no picture; None from a desktop that does not read them (it
+    /// does not serve "elements"). One that does gives them with every picture too, their refs kept from one reading
+    /// to the next while the controls are there.
+    fn elements(&self) -> Result<Option<Controls>, Trouble> {
+        Ok(None)
+    }
+
     /// What near() reads, read for no longer than `budget` where the desktop can be held to one, and whether the
-    /// reading ended before all of the reach was read (protocol's NEAR_PARTIAL). One that knows no budget reads as
+    /// reading ended before all of the reach was read (the wire's controls::PARTIAL). One that knows no budget reads as
     /// near() does.
     fn near_within(&self, x: f64, y: f64, reach: f64, _budget: Duration) -> Result<(Vec<Element>, bool), Trouble> {
         Ok((self.near(x, y, reach)?, false))
@@ -202,6 +223,12 @@ pub trait Desktop: Send + Sync {
 
     /// The providers the user can pick and the model in use, for the desktop's menu.
     fn providers(&self, _status: &Value) -> Result<(), Trouble> {
+        Ok(())
+    }
+
+    /// Kalino's settings as the core keeps them (the config message's items), and the language it speaks now (as its
+    /// setting lang has it), for the desktop's window and its agent.
+    fn config(&self, _items: &Value, _language: &str) -> Result<(), Trouble> {
         Ok(())
     }
 

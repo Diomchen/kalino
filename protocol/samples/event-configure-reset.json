@@ -1,0 +1,5 @@
+{
+ "kind": "configure",
+ "name": "records",
+ "reset": true
+}

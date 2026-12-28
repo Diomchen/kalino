@@ -17,7 +17,7 @@ final class Watch {
     private var lastMove = 0.0
     private(set) var keys = false             // whether key presses are watched (Input Monitoring is allowed)
     var menuBar: MenuBar?                     // its trigger key starts and stops the listening; Esc stops it
-    var chat: ChatPanel?                      // the hand on the conversation panel is not on the agent's work
+    var chat: WebPanel?                       // the hand on the conversation's window is not on the agent's work
 
     init(agent: Agent, input: Input) {
         self.agent = agent
@@ -75,7 +75,7 @@ final class Watch {
             return                                          // a modifier alone changes nothing on the screen
         }
         if type != .keyDown, chat?.contains(event.location) == true {
-            chat?.handBack()                                // the user's pointer on the panel: it is theirs again
+            chat?.handBack()                                // the user's pointer on the window: it is theirs again
             return                                          // moving, scrolling or resizing the conversation
         }
         if type == .keyDown {
@@ -90,6 +90,9 @@ final class Watch {
                 agent.hand.escaped(at: now)
                 menuBar?.escaped()
                 return
+            }
+            if chat?.typedIn == true {
+                return                                      // words typed for Kalino in the conversation's window
             }
             agent.hand.moved(press: true)
             return

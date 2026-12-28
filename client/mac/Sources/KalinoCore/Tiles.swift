@@ -6,7 +6,7 @@ import Darwin
 #endif
 
 /// A picture sent as the squares that changed since the one the host has (/observe?tiles=1, a look with "tiles"),
-/// on the grid the model reads pictures in: TILE in crates/agent/src/frame.rs; Canvas in crates/base/src/frames.rs puts
+/// on the grid the model reads pictures in: TILE in crates/wire/src/frame.rs; Canvas in crates/base/src/frames.rs puts
 /// the squares back. A partial last row or column of the picture counts as a square.
 public let tileSide = 32
 

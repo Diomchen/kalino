@@ -10,15 +10,16 @@
 //! they came, each call answered with what became of it, and the screenshot after the action in a user message of its
 //! own. A reply with no call is the model's last word to the user. The rest is every hosted planner's (hosted).
 
-use crate::brief::{closer, draw, folded, identity, shortcuts_said, int_of, number, open_app, open_app_tool, own_tools, point_at,
-                   stay_quiet_tool, wait_seconds, Failed, Machine, Tool, ALONGSIDE_TEXT, BATCH_TEXT, COLLAPSED,
-                   LOOK_FIRST, SPEECH_TEXT, WATCH_TEXT};
+use crate::brief::{closer, control_of, draw, folded, identity, shortcuts_said, int_of, number, open_app, open_app_tool,
+                   own_tools, point_at, stay_quiet_tool, typed_into, waited, Failed, Machine, Tool, ALONGSIDE_TEXT,
+                   BATCH_TEXT, COLLAPSED, CONTROL_TEXT, LOOK_FIRST, ROLE_TEXT, SPEECH_TEXT, TYPE_CONTROL_TEXT,
+                   UNTIL_TEXT, WATCH_TEXT};
 use crate::brief::as_action;
 use crate::hosted::{decided, Context, Exchange, Format, ReadsActs, Settings, ToolCall};
-use kalino_agent_core::action::MOST_NOTCHES;
-use kalino_base::protocol::{named_as, Decision, Json, Observation, Step};
+use kalino_base::protocol::{named_as, Decision, Json, Observation, Step, CONTROL, ROLE, UNTIL};
 use kalino_base::{keys, py};
 use kalino_models::reply::{Asked, Client, Error, Piece, Reply, LEAST};
+use kalino_wire::action::MOST_NOTCHES;
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -53,25 +54,50 @@ pub fn scroll_text() -> &'static str {
 }
 
 /// Whether a field of a screen action may be left out where the action names what it clicks: a click's point, the
-/// control being found by its name as the screen is when the click runs (the engine's resolve). In the click's own
-/// function, where every field is given, it may be null.
+/// control being found by its name as the screen is when the click runs (the engine's resolve), or by its number in the
+/// list beside the screenshot; that number itself, where there is a list. In the click's own function, where every
+/// field is given, it may be null.
 fn found_by_name(tool: &str, field: &str) -> bool {
-    tool == "click" && (field == "x" || field == "y")
+    tool == "click" && (field == "x" || field == "y") || field == CONTROL
 }
 
 /// What a call, or one of act's actions, lacks of `need`: a field it does not give, or gives as null where it could be
-/// left out (found_by_name). A click that names what it clicks (named_as) lacks no point.
+/// left out (found_by_name). A click that names what it clicks (named_as) lacks no point, and one that names a control
+/// by its number neither a point nor a name.
 fn lacking(tool: &str, a: &Json, need: Vec<String>) -> Vec<String> {
-    let named = tool == "click" && named_as(a).is_some();
+    let named = tool == "click" && (named_as(a).is_some() || control_of(a).is_some());
+    let numbered = tool == "click" && control_of(a).is_some();
     need.into_iter().filter(|k| {
         let optional = found_by_name(tool, k);
-        !(optional && named) && !a.get(k.as_str()).is_some_and(|v| !(optional && v.is_null()))
+        !(optional && named) && !(numbered && k == "name")
+            && !a.get(k.as_str()).is_some_and(|v| !(optional && v.is_null()))
     }).collect()
 }
 
 /// The screen's actions: each one's name, what it does and its fields, as a function of its own has them (functions)
-/// and as one of act's actions (act_function).
-pub fn screen_actions() -> Vec<Tool> {
+/// and as one of act's actions (act_function). Where the agent reads the front window's controls (`controls`), a click
+/// and a typing may name one by its number in the list beside the screenshot, and a wait may end at one.
+pub fn screen_actions(controls: bool) -> Vec<Tool> {
+    let mut out = screen_actions_alone();
+    if controls {
+        for t in &mut out {
+            let more = match t.name {
+                "click" => json!({CONTROL: {"type": "integer", "description": CONTROL_TEXT}}),
+                "type" => json!({CONTROL: {"type": "integer", "description": TYPE_CONTROL_TEXT}}),
+                "wait" => json!({UNTIL: {"type": "string", "description": UNTIL_TEXT},
+                                 ROLE: {"type": "string", "description": ROLE_TEXT}}),
+                _ => continue,
+            };
+            if let (Some(args), Some(more)) = (t.args.as_object_mut(), more.as_object()) {
+                args.extend(more.clone());
+            }
+        }
+    }
+    out
+}
+
+/// The screen's actions with no list of controls.
+fn screen_actions_alone() -> Vec<Tool> {
     vec![
         Tool { name: "click", text: CLICK_TEXT, args: json!({
             "x": int(), "y": int(), "button": {"type": "string", "enum": BUTTONS},
@@ -101,15 +127,18 @@ fn zoom() -> Value {
              json!({"x0": int(), "y0": int(), "x1": int(), "y1": int()}))
 }
 
-/// The screen's actions each a function of its own, and the closer look. A field that may be left out (found_by_name)
-/// may be null there, as a strict function gives every field, and its description says when (BY_NAME_TEXT).
-pub fn functions() -> Vec<Value> {
-    let mut out: Vec<Value> = screen_actions().into_iter().map(|t| {
+/// The screen's actions each a function of its own (a control named by its number where the agent reads them:
+/// `controls`), and the closer look. A field that may be left out (found_by_name) may be null there, as a strict
+/// function gives every field, and its description says when (BY_NAME_TEXT, a number's own).
+pub fn functions(controls: bool) -> Vec<Value> {
+    let mut out: Vec<Value> = screen_actions(controls).into_iter().map(|t| {
         let mut args = t.args;
         for (k, v) in args.as_object_mut().into_iter().flatten() {
             if found_by_name(t.name, k) {
                 v["type"] = json!([v["type"], "null"]);
-                v["description"] = json!(BY_NAME_TEXT);
+                if k != CONTROL {
+                    v["description"] = json!(BY_NAME_TEXT);
+                }
             }
         }
         function(t.name, t.text, args)
@@ -130,7 +159,7 @@ pub const ACT_ABOUT: &str = "Carry out actions on the computer.";
 
 /// The actions act takes on `machine`: the screen's, and opening an app where its agent opens apps by name.
 fn act_actions(machine: &Machine) -> Vec<Tool> {
-    let mut out = screen_actions();
+    let mut out = screen_actions(machine.controls);
     out.extend(own_tools(machine, false));
     out
 }
@@ -278,7 +307,7 @@ pub fn chatgpt_system(today: &str, width: u32, height: u32, spoken: bool, machin
 
 /// Whether an action can be one of act's: the screen's, or opening an app.
 fn is_action(name: &str) -> bool {
-    screen_actions().iter().chain(&[open_app_tool()]).any(|t| t.name == name)
+    screen_actions(false).iter().chain(&[open_app_tool()]).any(|t| t.name == name)
 }
 
 /// An act call's actions, each as a call of its own that answers to the act call (`call`, as it came); or why the call
@@ -438,8 +467,11 @@ fn steps(name: &str, a: &Json, sx: f64, sy: f64, width: f64, height: f64) -> Res
             let button = a.get("button").and_then(Value::as_str).filter(|b| BUTTONS.contains(b)).unwrap_or("left");
             let count = int_of(number(a.get("count"), 1.0))?.clamp(1, 3);
             let label = named_as(a).unwrap_or_default();
-            let given = ["x", "y"].iter().all(|k| a.get(*k).is_some_and(|v| !v.is_null()));
+            let given = ["x", "y"].iter().all(|k| a.get(*k).is_some_and(|v| !v.is_null())) && control_of(a).is_none();
             let mut args = if given { point("x", "y")? } else { Json::new() };
+            if let Some(n) = control_of(a) {
+                args.insert(CONTROL.into(), json!(n));
+            }
             args.insert("button".into(), json!(button));
             args.insert("count".into(), json!(count));
             if !hold.is_empty() {
@@ -467,10 +499,10 @@ fn steps(name: &str, a: &Json, sx: f64, sy: f64, width: f64, height: f64) -> Res
             args.extend(point("x", "y")?);
             vec![step("scroll", args)]
         }
-        "type" => vec![step("type", Json::from_iter([("text".to_string(), json!(a.get("text").map_or(String::new(), py::str_of)))]))],
+        "type" => typed_into(&a.get("text").map_or(String::new(), py::str_of), control_of(a)),
         "key" => vec![step("keys", Json::from_iter([("combo".to_string(),
                                                       json!(keys::combo(&a.get("keys").map_or(String::new(), py::str_of))))]))],
-        "wait" => vec![step("wait", Json::from_iter([("seconds".to_string(), json!(wait_seconds(a.get("seconds"))))]))],
+        "wait" => vec![step("wait", waited(a.get("seconds"), a.get(UNTIL), a.get(ROLE)))],
         _ if name == open_app_tool().name => open_app(a).into_iter().collect(),
         _ => vec![],
     })
@@ -534,7 +566,8 @@ impl ChatGPT {
     /// The functions a request gives: the screen's actions each a function of its own, or with Settings.act all in act
     /// (opening an app one of them); the closer look, and our own calls.
     fn listed(&self, s: &Settings) -> Vec<Value> {
-        let mut out = if s.act { vec![act_function_of(&s.machine, self.most), zoom()] } else { functions() };
+        let mut out = if s.act { vec![act_function_of(&s.machine, self.most), zoom()] }
+            else { functions(s.machine.controls) };
         out.extend(own_tools(&s.machine, s.spoken).iter().filter(|t| !s.act || t.name != open_app_tool().name)
             .map(|t| function(t.name, t.text, t.args.clone())));
         out
@@ -587,10 +620,10 @@ impl Format for ChatGPT {
     }
 
     /// An act call's actions are answered in one output, a line each (outputs).
-    fn next(&self, url: &str, answers: &[(ToolCall, String, bool)], note: &str, words: &str) -> Vec<Value> {
+    fn next(&self, url: &str, answers: &[(ToolCall, String, bool)], note: &str, words: &str, list: &str) -> Vec<Value> {
         let mut out = outputs(answers.iter().map(|(c, said, _)| (c, said.as_str())));
         let mut content = vec![image(url)];
-        content.extend([note, words].iter().filter(|t| !t.is_empty()).map(|t| text(t)));
+        content.extend([list, note, words].iter().filter(|t| !t.is_empty()).map(|t| text(t)));
         out.push(user(content));
         out
     }
@@ -936,7 +969,3 @@ pub fn clear_target(reply: &[Value], draft: &str) -> bool {
         }
     })
 }
-
-#[cfg(test)]
-#[path = "../../../tests/rust/planner/told.rs"]
-mod told;

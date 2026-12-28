@@ -1,17 +1,22 @@
-# The core's crates, one workspace: one Cargo.lock and one target (crates/target) for all of them, each built from its
-# own folder or from here (cargo test -p kalino-base). The agents' crates and the ears' (agent, voice, and client/)
-# are built on their own, with their own lock files and targets, as the scripts that build them expect, and are only
-# reached from the core by path. A test holds the members to the order the crates are layered in.
+# Every crate of Kalino's, one workspace: one Cargo.lock and one target (crates/target) for all of them, built from
+# here (cargo build -p kalino, cargo test --workspace) or from a crate's own folder. The crates under client/ name this
+# folder as their workspace (package.workspace). A test holds the members to the order the crates are layered in.
 [workspace]
 resolver = "2"
-members = ["base", "desktop", "models", "judge", "planner", "engine", "kalino"]
-exclude = ["voice", "agent"]
+members = ["wire", "voice", "agent", "base", "desktop", "models", "judge", "planner", "engine", "kalino", "../client/win",
+           "../client/linux", "../client/tauri"]
+# A plain build here leaves out two, built by name (-p) or with the rest (--workspace): the Windows agent, whose
+# program is kalino-agent as the Linux agent's is (built together for this machine, one would overwrite the other in
+# crates/target), and the window (client/tauri), which links to the system's GTK and WebKit (where the build has none,
+# with the stand-ins the packaging gives it: programs.stand_ins).
+default-members = ["wire", "voice", "agent", "base", "desktop", "models", "judge", "planner", "engine", "kalino",
+                   "../client/linux"]
 
 # The release's version, said here once: the core's crates take it (version.workspace = true) and kalino --version
-# reports it. The crates built on their own have none of their own; the voice reads this one (crates/voice/build.rs),
+# reports it. The agents' crates and the ears' have none of their own; the voice reads this one (crates/voice/build.rs),
 # for kalino-hear --version and the folder ONNX Runtime is unpacked into. A test finds it written nowhere else.
 [workspace.package]
-version = "0.2.1"
+version = "0.2.2"
 
 # A debug build (the tests') with its dependencies optimized: decoding and encoding pictures in them is many times
 # faster, and the crates' own code stays as the debugger reads it. The dependencies build once more, then not again.
@@ -42,9 +47,9 @@ opt-level = 3
 [profile.release.package.kalino-base]
 opt-level = 3
 
-# And the rest of a step's own work on the screenshot: its data URL's base64 (the agents' shared crate writes it) and
-# the uuid a model server keeps it by (sha2).
-[profile.release.package.kalino-agent-core]
+# And the rest of a step's own work on the screenshot: its data URL's base64 (the wire crate writes it) and the uuid
+# a model server keeps it by (sha2).
+[profile.release.package.kalino-wire]
 opt-level = 3
 
 [profile.release.package.sha2]
@@ -52,10 +57,10 @@ opt-level = 3
 
 # The voice's hot loops at full speed, the rest small: every frame of audio goes through them (the log-mel and
 # its FFT, the echo canceller, the tokenizer, the decoder's argmax over the vocabulary). Built for size they cost
-# the recognizer 27% more CPU per second of audio, and its final came later. The same list as crates/voice/Cargo.toml's,
-# which builds the voice too.
+# the recognizer 27% more CPU per second of audio, and its final came later.
 [profile.release.package.kalino-voice]
 opt-level = 3
+strip = true                # kalino-hear's crate: an override does not take the profile's strip, so it kept its symbols
 [profile.release.package.sonora-aec3]
 opt-level = 3
 [profile.release.package.sonora-common-audio]
@@ -78,3 +83,24 @@ opt-level = 3
 [profile.release.package.kalino]
 opt-level = 3
 strip = true                # an override does not take the profile's strip: without it the program kept its symbols
+
+# The agents (client/linux, client/win) as the installers carry them, built with --profile agent: for speed, with thin
+# LTO over four units. The overrides of release above come along, all of them at this level.
+[profile.agent]
+inherits = "release"
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+
+# The window (client/tauri) as the installers carry it, built with --profile window: small, release's fat LTO over one
+# unit. The crates release builds for speed come along built small too, as the window had them on its own.
+[profile.window]
+inherits = "release"
+opt-level = "s"
+
+[profile.window.package.jpeg-encoder]
+opt-level = "s"
+[profile.window.package.kalino-wire]
+opt-level = "s"
+[profile.window.package.sha2]
+opt-level = "s"

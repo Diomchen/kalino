@@ -1,16 +1,17 @@
 //! The user's language, and what everything is called in it. The code is written in English; every word in another
 //! language is in the core's languages file (crates/languages.json, built in from where it lies, never copied),
-//! under that language: the lines Kalino shows (each keyed by its English, put into words by the agent crate's
+//! under that language: the lines Kalino shows (each keyed by its English, put into words by the wire crate's
 //! lang, which reads the same file), what a computer set to that language calls things (an app, a folder), the
 //! words people say for a concept (stop, resume), the patterns that find words, punctuation.
 //!
 //! The language is picked once per process: the one its command line names (kalino --lang zh, which is kept for the
-//! next ones), else KALINO_LANG, else "lang" in the settings file, else English, whatever the system is set to. What
-//! users say is understood in every language, whatever the one shown.
+//! next ones), else KALINO_LANG, else "lang" in the settings file, else the first of the system's languages that
+//! Kalino speaks (the preferred languages of a Mac or of Windows, LANGUAGE, LC_ALL, LC_MESSAGES or LANG on Linux),
+//! else English. What users say is understood in every language, whatever the one shown.
 
 use crate::{places, py};
 use fancy_regex::Regex;
-use kalino_agent_core::lang as agent;
+use kalino_wire::lang as agent;
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
@@ -21,11 +22,11 @@ pub use agent::SOURCE;
 pub const OPTION: &str = "--lang";
 
 /// The languages file as it is written.
-pub const TEXT: &str = include_str!("../../languages.json");
+pub use kalino_wire::lang::TEXT;
 
 /// Where the language picked is kept for the next processes.
 pub fn settings() -> PathBuf {
-    places::config().join("settings.json")
+    places::kalino().join(places::SETTINGS)
 }
 
 /// The file, each language's sections in the file's order.
@@ -57,17 +58,8 @@ pub fn named(args: &[String]) -> String {
     String::new()
 }
 
-/// The language the settings file keeps; none when it has none, or was written by hand, and wrongly.
-fn kept() -> String {
-    match places::read_private(&settings()) {
-        Ok(Value::Object(m)) => match m.get("lang") {
-            Some(Value::String(s)) => s.clone(),
-            Some(Value::Null) | None => String::new(),
-            Some(other) => other.to_string(),
-        },
-        _ => String::new(),
-    }
-}
+/// The language the settings file keeps, and the system's languages (the wire crate's lang, the agents' too).
+use agent::{kept, system};
 
 static CURRENT: RwLock<Option<&'static str>> = RwLock::new(None);
 
@@ -88,9 +80,19 @@ pub fn current() -> &'static str {
         return code;
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let code = agent::pick(&[&named(&args), &kalino_lang(), &kept()]);
+    let (named, set, kept, system) = (named(&args), kalino_lang(), kept(), system());
+    let settings: Vec<&str> = [named.as_str(), set.as_str(), kept.as_str()].into_iter()
+        .chain(system.iter().map(String::as_str)).collect();
+    let code = agent::pick(&settings);
     *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = Some(code);
     code
+}
+
+/// The language picked again, as a process starting now would pick it: what use_language picked no longer stands
+/// (the settings file's lang changed while Kalino runs).
+pub fn pick_again() {
+    *PICKED.write().unwrap_or_else(|e| e.into_inner()) = None;
+    *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Show lines in this language from now on (a run whose cases were recorded in it): as KALINO_LANG would, before
@@ -100,14 +102,19 @@ pub fn use_language(code: &str) {
     *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// Show lines in this language from now on, in this process and the ones after it (the settings file, which holds
-/// no more than this today, is made anew when it cannot be read). What KALINO_LANG says, when that is another one:
-/// it goes before what is kept, in the processes after this.
+/// Show lines in this language from now on, in this process and the ones after it. A settings file that cannot be
+/// read is not written over (it holds the other settings too): the language is this process's alone then, and the
+/// error says why. What KALINO_LANG says, when that is another one: it goes before what is kept, in the processes
+/// after this.
 pub fn remember(code: &str) -> std::io::Result<String> {
     let over = std::env::var("KALINO_LANG").unwrap_or_default();     // the environment's: the next processes have it
     let mut had = match places::read_private(&settings()) {
         Ok(Value::Object(m)) => m,
-        _ => Map::new(),
+        Ok(_) => Map::new(),
+        Err(e) => {
+            use_language(code);
+            return Err(e);
+        }
     };
     had.insert("lang".into(), Value::String(code.into()));
     places::write_private(&settings(), &Value::Object(had))?;
@@ -160,6 +167,11 @@ fn every(section: &str, key: &str) -> Vec<String> {
     once(languages().into_iter().flat_map(|code| {
         strings(found.iter().find(|(c, _)| *c == code).map(|(_, v)| *v))
     }))
+}
+
+/// Items one after another, as the user's language lists them ("a, b, c").
+pub fn listed<S: AsRef<str>>(items: &[S]) -> String {
+    items.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(&tr(", ", &[]))
 }
 
 /// What `english` names is called in a language, the user's unless given (""): the first name the file has for it

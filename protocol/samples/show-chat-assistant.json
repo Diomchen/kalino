@@ -1,0 +1,8 @@
+{
+ "chat": {
+  "who": "assistant",
+  "text": "I opened the calculator.",
+  "key": "a3",
+  "detail": "Clicked Calculator in the Dock"
+ }
+}

@@ -3,20 +3,44 @@ import AppKit
 import KalinoCore
 
 /// Pictures of what the agent shows, drawn by the code that shows it, to see how it looks without a screen of its own
-/// (kalino-agent --draw-chat FILE). FILE is the conversation panel; beside it FILE-menu.png is the menu's status card,
-/// FILE-mark.png the mark in its poses, FILE-choice.png the mark beside another look of it, FILE-bar.png the icon and
-/// the status line in menu bars of several kinds, and FILE-overlay.png the subtitle and a hint. The screens they lie on
-/// are made up; the words are the agent's, in the user's language.
+/// (kalino-agent --draw FILE): FILE-menu.png the card at the top of the menu, FILE-mark.png the mark in its poses,
+/// FILE-choice.png the mark beside another look of it, FILE-bar.png the icon and the status line in menu bars of
+/// several kinds, and FILE-overlay.png the subtitle and a hint. The screens they lie on are made up; the words are the
+/// agent's, in the user's language. The window's page is seen in a browser (client/ui: npm run dev).
 public enum Sample {
     public static func draw(to path: String) throws {
         _ = NSApplication.shared
         let base = path.hasSuffix(".png") ? String(path.dropLast(4)) : path
-        try ChatPanel.drawSample(to: path)
-        try MenuCard.drawSample(to: base + "-menu.png")
+        try Picture.write(cards(), to: base + "-menu.png")
         try Picture.write(marks(), to: base + "-mark.png")
         try Picture.write(choice(), to: base + "-choice.png")
         try Picture.write(bars(), to: base + "-bar.png")
         try Picture.write(overlays(), to: base + "-overlay.png")
+    }
+
+    // ------------------------------------------------------------------------------------------------ the menu
+
+    /// The card at the top of the menu as the menu shows it (MenuBar.card), on the menu's light grey: while the agent
+    /// acts and the user is heard all the time; and with no core connected and the keys not seen (no Input
+    /// Monitoring).
+    private static func cards() -> NSView {
+        let keys = TriggerKey.name(TriggerKey.rightCommand)
+        let acting = MenuState(listening: false, always: true, connected: true, status: Lang.tr("Acting"),
+                               state: CoreState.acting.rawValue)
+        let alone = MenuState(listening: false, always: false, connected: false, status: "")
+        return stacked([(acting, true), (alone, false)].compactMap { s, watched -> NSView? in
+            guard let card = MenuCard.item(MenuBar.card(s, keysWatched: watched, keys: keys)).view else {
+                return nil
+            }
+            let back = Drawn(NSSize(width: card.frame.width, height: card.frame.height + 16)) { rect in
+                NSColor(srgbRed: 0.93, green: 0.93, blue: 0.93, alpha: 1).setFill()
+                rect.fill()
+            }
+            back.appearance = NSAppearance(named: .aqua)
+            card.setFrameOrigin(NSPoint(x: 0, y: 8))
+            back.addSubview(card)
+            return back
+        })
     }
 
     // ------------------------------------------------------------------------------------------------ the mark
@@ -176,7 +200,7 @@ public enum Sample {
                            ["keys": TriggerKey.name(TriggerKey.rightCommand)])
         let small = NSSize(width: 900, height: 150)
         return stacked([
-            desk(Desk(size: small, tall: 0), heard(Lang.tr("Stop what is under way"))),
+            desk(Desk(size: small, tall: 0), heard(Lang.tr("Stop"))),
             desk(Desk(look: .dark, size: small, tall: 0), heard(long + " " + long)),
             desk(Desk(look: .dark, size: small, tall: 0), [],
                  hint: Lang.tr("Shortcut: {keys}", ["keys": TriggerKey.name(TriggerKey.rightCommand)])),

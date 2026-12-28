@@ -1,0 +1,78 @@
+{
+ "config": [
+  {
+   "name": "lang",
+   "title": "Language",
+   "group": "general",
+   "kind": "choice",
+   "value": "system",
+   "default": "system",
+   "choices": [
+    "system",
+    "en",
+    "zh"
+   ],
+   "labels": [
+    "Follow the system",
+    "English",
+    "Chinese"
+   ]
+  },
+  {
+   "name": "records",
+   "title": "Data location",
+   "group": "records",
+   "kind": "folder",
+   "value": "/home/u/Records",
+   "default": "/home/u/Records",
+   "note": "The folder /proc/x cannot be written, so the records stay where they were"
+  },
+  {
+   "name": "listen_key",
+   "title": "Shortcut",
+   "group": "voice",
+   "kind": "keys",
+   "value": [
+    54
+   ],
+   "default": [
+    54
+   ]
+  },
+  {
+   "name": "always_listen",
+   "title": "Always listen",
+   "group": "voice",
+   "kind": "switch",
+   "value": true,
+   "default": true
+  },
+  {
+   "name": "fast",
+   "title": "Fast mode",
+   "group": "model",
+   "kind": "switch",
+   "value": false,
+   "default": false
+  },
+  {
+   "name": "effort",
+   "title": "Thinking level",
+   "group": "model",
+   "kind": "choice",
+   "value": "low",
+   "default": "low",
+   "choices": [
+    "xhigh",
+    "medium",
+    "low"
+   ],
+   "labels": [
+    "High",
+    "Medium",
+    "Low"
+   ]
+  }
+ ],
+ "language": "en"
+}

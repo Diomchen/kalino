@@ -36,7 +36,8 @@ use launch::fail;
 #[cfg(windows)]
 fn real_desktop() -> Arc<dyn desktop::Desktop> {
     win::init();
-    win::follow_parent();
+    // started by kalino start, it ends with it, at once where that has ended already (the core names itself in PARENT)
+    let _following = parent::follow(std::env::var(parent::PARENT).ok().as_deref(), std::time::Duration::from_secs(1));
     if !win::first_instance() {
         fail("kalino-agent is already running");
     }
@@ -49,13 +50,13 @@ fn real_desktop() -> Arc<dyn desktop::Desktop> {
 }
 
 fn main() {
-    launch::start(real_desktop, log, |agent, keys, server| {
+    launch::start(real_desktop, log, |agent, started, server| {
         #[cfg(windows)]
         {
             std::thread::spawn(move || server.serve_forever());
-            win::run(agent, keys);
+            win::run(agent, started.keys);
         }
         #[cfg(not(windows))]
-        let _ = (agent, keys, server);
+        let _ = (agent, started, server);
     }, true);
 }

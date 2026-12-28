@@ -19,13 +19,13 @@
 
 use crate::protocol::{Json, Observation};
 use crate::py;
-use kalino_agent_core::frame::Frame;
-use kalino_agent_core::{picture, wire};
+use kalino_wire::frame::Frame;
+use kalino_wire::{picture, wire};
 use serde_json::Value;
 use std::path::Path;
 
-/// The square of pixels one token covers (16-pixel patches, merged 2x2): the agent crate's.
-pub use kalino_agent_core::frame::TILE;
+/// The square of pixels one token covers (16-pixel patches, merged 2x2): the wire crate's.
+pub use kalino_wire::frame::TILE;
 /// The processor enlarges a picture of fewer than 256x256 pixels: no part is cut smaller.
 pub const MIN_SIDE: usize = 256;
 /// A change scattered over more parts than this goes as the whole picture.
@@ -301,7 +301,7 @@ impl Grid {
 /// Which squares differ in any pixel, as a grid; a partial last row or column counts as a square. The pictures are
 /// the same size.
 pub fn changed(before: &Frame, after: &Frame) -> Grid {
-    let (columns, rows) = kalino_agent_core::frame::tile_grid(after.width, after.height);
+    let (columns, rows) = kalino_wire::frame::tile_grid(after.width, after.height);
     if (before.width, before.height) != (after.width, after.height) {
         return Grid { columns, rows, cells: vec![true; columns * rows] };
     }
@@ -374,7 +374,7 @@ impl Canvas {
         if w == 0 || h == 0 {
             return Err(format!("a picture of no size ({w} by {h})"));      // a Frame has pixels, or it is none
         }
-        let (gw, gh) = kalino_agent_core::frame::tile_grid(w, h);
+        let (gw, gh) = kalino_wire::frame::tile_grid(w, h);
         let (all, tiles): (bool, Vec<usize>) = match answer.get("tiles") {
             Some(Value::String(all)) if all == "all" => (true, (0..gw * gh).collect()),
             Some(Value::Array(t)) => {

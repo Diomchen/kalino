@@ -146,6 +146,11 @@ pub struct CoreConfig {
     /// void it at once, as they void a short one.
     #[serde(default)]
     pub keep_long: Num,
+    /// early = probe with a hold: words that held still are asked about as finished (the model, told the user was
+    /// still speaking, waited for the rest), and a step it chooses not cheap to undo runs once the words end as it read
+    /// them. Not one of Python's: off in its recordings, and written only when on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pause_is_done: bool,
 }
 
 mod defaults {
@@ -343,6 +348,10 @@ pub struct Core {
     pub(crate) planning: Option<(String, i64, i64)>,
     plan_from: Vec<Words>,
     plan_partial: bool,
+    /// early = probe: the words being spoken have held still (hold), and a plan from them is asked as finished
+    held_still: bool,
+    /// the plan out was asked as finished from words held still, not yet final (held_still)
+    plan_at_pause: bool,
     plan_at: Num,
     came_at: Num,
     /// The runtime's replies come in pieces, and it tells when one begins writing (Began): as it says from the start
@@ -435,7 +444,7 @@ impl Core {
             cancelled: false, halted: false, status: "idle", segments: vec![], before: 0, partial: String::new(),
             speaking: false, void: false, esc_stopped: false, final_at: None, settling: None, speech_paused: false,
             stopped: vec![], stops_heard: 0, switched: HashSet::new(), obs: None, observing: None, planning: None,
-            plan_from: vec![], plan_partial: false, plan_at: Num::Float(0.0), came_at: Num::Float(f64::NEG_INFINITY),
+            plan_from: vec![], plan_partial: false, held_still: false, plan_at_pause: false, plan_at: Num::Float(0.0), came_at: Num::Float(f64::NEG_INFINITY),
             pieces: false, began: String::new(),
             writing: None, after: None, later: vec![], used: false, probing: None, held: None, bar, acting: None,
             unsettled: None, early_reply: None, want_cycle: false, timer: None, holding: None, checking: None,
@@ -735,7 +744,7 @@ impl Core {
         let mut out = vec![];
         if !self.speaking {
             if self.cfg.session && OVER.contains(&self.status) {
-                self.next_request();
+                self.next_request_for_words();
             }
             self.speaking = true;
             if partial_mode || (self.cfg.barge_in && !self.segments.is_empty()) {
@@ -747,6 +756,9 @@ impl Core {
                 self.strikes = 0;
             }
         }
+        // the same words written anew, a stop or a space aside (the recognizer put a question mark at their end): they
+        // still hold
+        let restated = partial_mode && !ev.text.is_empty() && lx::bare(&ev.text) == lx::bare(&self.partial);
         if partial_mode && !ev.text.is_empty() {  // an empty partial: speech heard, no word of it yet
             let said = if lx::says_nothing(&ev.text) { String::new() } else { ev.text.clone() };
             // Planned from: every change of the words, or (lull) the words the user fell silent on; not those read
@@ -800,6 +812,10 @@ impl Core {
         if !self.said().is_empty() || self.talk.is_empty() {
             self.status = "working";
         }
+        if self.cfg.pause_is_done && restated && (self.held_still || self.holding.is_some()) {
+            return out;                           // still: the hold goes on, or the words have held already
+        }
+        self.held_still = false;
         if self.cfg.hold.f() != 0.0 && self.cfg.early != "lull" {
             let holding = self.next("hold");
             self.holding = Some(holding.clone());
@@ -813,7 +829,10 @@ impl Core {
     /// The words being spoken changed (and held still, see hold): ask from them. A plan out from words the user fell
     /// silent on can act on nothing once they speak on (early = lull): it is void at once.
     fn heard_more(&mut self, t: Num) -> Vec<Effect> {
-        let mut out = if self.at_lull() && self.planning.is_some() && !self.fresh() { self.void_plan("the user spoke on") } else { vec![] };
+        // a plan from words the user fell silent on (lull, or a pause asked about as finished) acts on nothing once
+        // they spoke on: void, so that the words they hold still on now are asked about at once
+        let spoken_on = (self.at_lull() || self.plan_at_pause) && self.planning.is_some() && !self.fresh();
+        let mut out = if spoken_on { self.void_plan("the user spoke on") } else { vec![] };
         if self.idle() && !self.fresh() {
             out.extend(self.cycle(t, "speech", None));
             return out;
@@ -843,7 +862,7 @@ impl Core {
         }
         self.words_at = Some(t);
         if self.cfg.session && OVER.contains(&self.status) {
-            self.next_request();
+            self.next_request_for_words();
         }
         // Words after a refused step answer it: a request of its own reads whether they say yes (CheckYes), and the
         // model may take that very step once only on a yes (blocked); later words take the answer back. An utterance
@@ -876,6 +895,7 @@ impl Core {
     /// The user's finished words, once any answer in them is out to be read (final_words).
     fn heard(&mut self, t: Num, text: Words, continuing: bool) -> Vec<Effect> {
         self.stops_heard = 0;
+        self.held_still = false;
         self.speaking = false;
         self.partial = String::new();
         self.holding = None;
@@ -924,17 +944,35 @@ impl Core {
             }
             out = self.void_plan("the final has other words");   // it read half a sentence; the whole one is here now
         } else if settled && waiting.as_ref().is_some_and(|w| w.2 == self.version) {
-            // The step waiting on the judge was planned from these very words: it needs no judge now.
-            let (_, step, version, el) = waiting.expect("checked");
+            // The step waiting on the judge was planned from these very words: it needs no judge now. One a plan at a
+            // pause chose (held under its plan's request) is that plan's reply taken, as the user ended as it read.
+            let (id, step, version, el) = waiting.expect("checked");
             self.probing = None;
             self.held = None;
-            return self.commit(t, step, version, el);
+            let mut out: Vec<Effect> = if id.starts_with('p') {
+                vec![Effect::Accepted(Accepted { request: id })]
+            } else {
+                vec![]
+            };
+            out.extend(self.commit(t, step, version, el));
+            return out;
         }
         out.extend(self.cycle(t, "final", None));
         out
     }
 
     /// session: the request before is done, and its words are no longer what to do.
+    /// The next request, for words the user began once the last one was over (typed, or spoken: as they begin to be
+    /// heard, or with their final). A step put to the user whose request ended with the model speaking to them (its own
+    /// "send it?") still waits for their answer: the words they say to that are its answer too. Not one of Python's,
+    /// which dropped the question with the request, so that a "send" said then was no yes, and the step was put to the
+    /// user again.
+    fn next_request_for_words(&mut self) {
+        let carried = if self.status == "replied" { self.asked.take() } else { None };
+        self.next_request();
+        self.asked = carried;
+    }
+
     fn next_request(&mut self) {
         self.before += self.segments.len() as i64;
         self.request_from = self.history.len();
@@ -1015,7 +1053,7 @@ impl Core {
             self.status = "cancelled";
             self.want_cycle = false;
             self.checking = None;
-            out.extend([show(Overlay::STOPPED, ""), say(&tr("Okay, stopped.", &[]))]);
+            out.extend([show(Overlay::STOPPED, ""), say(&stopped_line())]);
             return out;
         }
         if self.halted {
@@ -1094,7 +1132,7 @@ impl Core {
             return out;
         }
         self.status = "stopped";
-        out.extend([show(Overlay::STOPPED, ""), say(&tr("Okay, stopped.", &[]))]);
+        out.extend([show(Overlay::STOPPED, ""), say(&stopped_line())]);
         out
     }
 
@@ -1254,7 +1292,7 @@ impl Core {
         }
         self.observing = None;
         match &ev.observation {
-            None => self.strike(ev.t, &tr("The screen could not be read", &[])),
+            None => self.strike(ev.t, &unread_line()),
             Some(o) => self.seen(ev.t, o.clone()),
         }
     }
@@ -1293,6 +1331,7 @@ impl Core {
         self.planning = Some((rid.clone(), self.version, self.focus_epoch));
         self.plan_from = transcript.clone();
         self.plan_partial = partial;
+        self.plan_at_pause = partial && self.held_still && !self.at_lull();
         self.plan_at = t;
         let observation = self.obs.clone().expect("a plan follows a look");
         let after = |then: Option<Num>| then.map(|then| (observation.t - then).f()).filter(|s| *s >= 0.0);
@@ -1300,7 +1339,8 @@ impl Core {
         self.plan_shot = (rid.clone(), observation.t);
         let mut out = vec![
             Effect::Plan(Plan { request: rid.clone(), version: self.version, transcript, observation,
-                                history: self.history.clone(), partial: partial && !self.at_lull(), first: self.before,
+                                history: self.history.clone(), partial: partial && !self.at_lull(),
+                                held: self.plan_at_pause, first: self.before,
                                 unfinished: self.unfinished.clone(), since }),
             start_timer(&format!("plan:{rid}"), t + self.cfg.plan_timeout),
         ];
@@ -1499,7 +1539,7 @@ impl Core {
         };
         self.used = false;
         let out = if self.plan_partial || !self.fresh() {
-            self.tentative(ev.t, d, p.1)
+            self.tentative(ev.t, d, p.1, &ev.request)
         } else {
             self.decide(ev.t, d, p.1, &ev.request)
         };
@@ -1531,7 +1571,7 @@ impl Core {
     /// A plan made before the user finished, or from words heard before the ones heard now: only an action may go
     /// ahead, and only from the words heard now (probe: once a probe rates it likely to survive the rest of the
     /// utterance; model: as the model chose it; lull: none).
-    fn tentative(&mut self, t: Num, d: Decision, version: i64) -> Vec<Effect> {
+    fn tentative(&mut self, t: Num, d: Decision, version: i64, request: &str) -> Vec<Effect> {
         if self.status == "offline" {
             self.status = "working";
         }
@@ -1559,8 +1599,17 @@ impl Core {
             return self.send(t, step, version, el);
         }
         let Some(step) = step else { return self.hold(t) };
-        if !self.probes() || !self.bar.iter().any(|(k, _)| *k == step.kind)
-            || (ELEMENT_BOUND.contains(&step.kind.as_str()) && el.is_none()) || !self.blocked(&step, el.as_ref()).is_empty() {
+        let undone = self.bar.iter().any(|(k, _)| *k == step.kind);           // a kind cheap to undo
+        let unaimed = ELEMENT_BOUND.contains(&step.kind.as_str()) && el.is_none();
+        let blocked = !self.blocked(&step, el.as_ref()).is_empty();
+        if self.plan_at_pause && !undone && !unaimed && !blocked && self.fresh() {
+            // Asked at a pause, it chose a step not cheap to undo: it runs once the words end as it read them (heard),
+            // with no plan again; else it is let go. One the user would be asked about waits for the plan from their
+            // finished words, which asks.
+            self.held = Some((request.to_string(), step, version, el));
+            return vec![];
+        }
+        if !self.probes() || !undone || unaimed || blocked {
             return self.hold(t);
         }
         let (transcript, partial) = self.plan_input();
@@ -1692,7 +1741,7 @@ impl Core {
             let step = d.step.clone().expect("an act has its step");
             let el = self.element_of(&step);
             if ELEMENT_BOUND.contains(&step.kind.as_str()) && el.is_none() {
-                return self.strike(t, &tr("The control the model pointed at is not there", &[]));
+                return self.strike(t, &not_there_line());
             }
             if self.answering_for(&step) {
                 self.after_answer = Some((t, d, version, request.into()));   // the user's answer is being read
@@ -1920,7 +1969,7 @@ impl Core {
                                   label: a.label.clone(), ..Step::default() };
                 self.left_to_user(ev.t, &reason, step, &a.window, &a.action_id)
             }
-            _ => self.strike(ev.t, &tr("“{label}” did not work", &[("label", &a.label)])),
+            _ => self.strike(ev.t, &failed_line(&a.label)),
         }
     }
 
@@ -2041,7 +2090,7 @@ impl Core {
         let version = self.version;
         let el = self.element_of(&step);
         if ELEMENT_BOUND.contains(&step.kind.as_str()) && el.is_none() {
-            self.stream_over("failed", &tr("The control the model pointed at is not there", &[]));
+            self.stream_over("failed", &not_there_line());
             return out;
         }
         let why = self.blocked(&step, el.as_ref());
@@ -2225,7 +2274,7 @@ impl Core {
         if status == "rejected" {
             return self.cycle(t, "rejected", None);
         }
-        self.strike(t, &tr("“{label}” did not work", &[("label", &label)]))
+        self.strike(t, &failed_line(&label))
     }
 
     // ------------------------------------------------------------- world
@@ -2303,6 +2352,9 @@ impl Core {
         }
         if Some(name) == self.holding.as_deref() {
             self.holding = None;
+            // Asked from words that held still, the model is told they are finished, as they may be: told the user
+            // was still speaking, it waited for the rest (12-27, a user's first search: two waits, 4.4 s to act)
+            self.held_still = self.cfg.early == "probe" && self.cfg.pause_is_done;
             return self.heard_more(ev.t);
         }
         if Some(name) == self.timer.as_deref() {
@@ -2314,7 +2366,7 @@ impl Core {
         }
         if self.observing.as_ref().is_some_and(|o| name == format!("obs:{o}")) {
             self.observing = None;
-            return self.strike(ev.t, &tr("The screen could not be read", &[]));
+            return self.strike(ev.t, &unread_line());
         }
         if let Some(rid) = self.reading().filter(|r| name == format!("plan:{r}")).cloned() {
             // a reply whose actions run as they are read: given up once it stops coming, what ran of it recorded
@@ -2418,6 +2470,26 @@ fn joined(words: &[Words]) -> String {
 
 fn start_timer(name: &str, at: Num) -> Effect {
     Effect::StartTimer(StartTimer { timer: name.into(), at })
+}
+
+/// What the user hears once a stop has stopped the work.
+fn stopped_line() -> String {
+    tr("Okay, stopped.", &[])
+}
+
+/// Why the work stops where no picture of the screen came.
+fn unread_line() -> String {
+    tr("The screen could not be read", &[])
+}
+
+/// Why the work stops where a step names a control the screen does not have.
+fn not_there_line() -> String {
+    tr("The control the model pointed at is not there", &[])
+}
+
+/// Why the work stops where a step did not work.
+fn failed_line(label: &str) -> String {
+    tr("“{label}” did not work", &[("label", label)])
 }
 
 fn show(status: &str, label: &str) -> Effect {

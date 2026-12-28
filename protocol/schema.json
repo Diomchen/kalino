@@ -1,0 +1,1046 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "title": "Kalino's messages between its core and its windows",
+ "description": "The one definition of every message: what the core shows (show), what a window sends the core (event) with the inbox's answer (inbox), what a window asks of the app that holds it (hostEvent), and what that app tells its window (hostMessage). README.md says where each goes.",
+ "$defs": {
+  "show": {
+   "description": "A message from the core to the desktop's agent and its window: POST /show, one a call.",
+   "oneOf": [
+    {
+     "$ref": "#/$defs/state"
+    },
+    {
+     "$ref": "#/$defs/chat"
+    },
+    {
+     "$ref": "#/$defs/caption"
+    },
+    {
+     "$ref": "#/$defs/providers"
+    },
+    {
+     "$ref": "#/$defs/download"
+    },
+    {
+     "$ref": "#/$defs/config"
+    }
+   ]
+  },
+  "state": {
+   "description": "How the run stands: its state, its words in the user's language, the step's label, and where the step acts (a box, or a ring at a point).",
+   "type": "object",
+   "required": [
+    "state",
+    "status"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "state": {
+     "enum": [
+      "Listening",
+      "Acting",
+      "Choose",
+      "Done",
+      "Paused",
+      "All paused",
+      "Resumed",
+      "Stopped",
+      "Stuck",
+      "Offline, waiting to reconnect",
+      "Back online"
+     ]
+    },
+    "status": {
+     "type": "string"
+    },
+    "label": {
+     "type": "string"
+    },
+    "box": {
+     "type": "array",
+     "items": {
+      "type": "number"
+     },
+     "minItems": 4,
+     "maxItems": 4
+    },
+    "ring": {
+     "type": "array",
+     "items": {
+      "type": "number"
+     },
+     "minItems": 2,
+     "maxItems": 2
+    }
+   }
+  },
+  "chat": {
+   "type": "object",
+   "required": [
+    "chat"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "chat": {
+     "$ref": "#/$defs/line"
+    }
+   }
+  },
+  "line": {
+   "description": "A line of the conversation: the user's words (one stretch of talk under one key, sent again as more words come), what the assistant did or said (detail under it; its key sent again rewrites that line where it is), or a note in its tone.",
+   "type": "object",
+   "required": [
+    "who",
+    "text"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "who": {
+     "enum": [
+      "user",
+      "assistant",
+      "note"
+     ]
+    },
+    "text": {
+     "type": "string"
+    },
+    "key": {
+     "type": "string"
+    },
+    "detail": {
+     "type": "string"
+    },
+    "tone": {
+     "$ref": "#/$defs/tone"
+    }
+   }
+  },
+  "tone": {
+   "description": "A note's tone, for its colour and icon: how to, done, under way, went wrong.",
+   "enum": [
+    "tip",
+    "ok",
+    "wait",
+    "error"
+   ]
+  },
+  "caption": {
+   "description": "The words heard so far, at the bottom of the screen.",
+   "type": "object",
+   "required": [
+    "caption"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "caption": {
+     "type": "string"
+    }
+   }
+  },
+  "providers": {
+   "type": "object",
+   "required": [
+    "providers"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "providers": {
+     "$ref": "#/$defs/status"
+    }
+   }
+  },
+  "status": {
+   "description": "The model in use and how to change it: the last word on what happened (note, in its tone), the ChatGPT account, the models to pick from, each kind of provider with its providers and their fields (a secret only as whether it is set), and the item that updates Kalino.",
+   "type": "object",
+   "required": [
+    "use",
+    "name",
+    "note",
+    "tone",
+    "account",
+    "models",
+    "groups"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "use": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    },
+    "note": {
+     "type": "string"
+    },
+    "tone": {
+     "anyOf": [
+      {
+       "$ref": "#/$defs/tone"
+      },
+      {
+       "const": ""
+      }
+     ]
+    },
+    "account": {
+     "type": "object",
+     "required": [
+      "signed_in",
+      "email",
+      "waiting"
+     ],
+     "additionalProperties": false,
+     "properties": {
+      "signed_in": {
+       "type": "boolean"
+      },
+      "email": {
+       "type": "string"
+      },
+      "waiting": {
+       "type": "boolean"
+      }
+     }
+    },
+    "models": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "required": [
+       "provider",
+       "title",
+       "model",
+       "on"
+      ],
+      "additionalProperties": false,
+      "properties": {
+       "provider": {
+        "type": "string"
+       },
+       "title": {
+        "type": "string"
+       },
+       "model": {
+        "type": "string"
+       },
+       "on": {
+        "type": "boolean"
+       }
+      }
+     }
+    },
+    "groups": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "required": [
+       "title",
+       "providers"
+      ],
+      "additionalProperties": false,
+      "properties": {
+       "title": {
+        "type": "string"
+       },
+       "providers": {
+        "type": "array",
+        "items": {
+         "$ref": "#/$defs/provider"
+        }
+       }
+      }
+     }
+    },
+    "update": {
+     "type": "object",
+     "required": [
+      "version",
+      "busy"
+     ],
+     "additionalProperties": false,
+     "properties": {
+      "version": {
+       "type": "string",
+       "description": "a later version an update found it could not put in place itself; empty when none"
+      },
+      "busy": {
+       "type": "boolean"
+      }
+     }
+    }
+   }
+  },
+  "provider": {
+   "type": "object",
+   "required": [
+    "id",
+    "title",
+    "detail",
+    "ready",
+    "needs",
+    "fields"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "id": {
+     "type": "string"
+    },
+    "title": {
+     "type": "string"
+    },
+    "detail": {
+     "type": "string"
+    },
+    "ready": {
+     "type": "boolean"
+    },
+    "needs": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
+    "login": {
+     "type": "string"
+    },
+    "fields": {
+     "type": "array",
+     "items": {
+      "$ref": "#/$defs/field"
+     }
+    }
+   }
+  },
+  "field": {
+   "description": "A provider's setting: a secret says only whether it is set; any other its value, and a model its choices when there are some.",
+   "type": "object",
+   "required": [
+    "name",
+    "title",
+    "missing"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "title": {
+     "type": "string"
+    },
+    "missing": {
+     "type": "boolean"
+    },
+    "secret": {
+     "const": true
+    },
+    "set": {
+     "type": "boolean"
+    },
+    "value": {
+     "type": "string"
+    },
+    "choices": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    }
+   }
+  },
+  "download": {
+   "description": "A voice model downloading for the first start: done of total bytes, and whether it runs, is done or failed (why).",
+   "type": "object",
+   "required": [
+    "download"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "download": {
+     "type": "object",
+     "required": [
+      "id",
+      "title",
+      "done",
+      "total",
+      "state"
+     ],
+     "additionalProperties": false,
+     "properties": {
+      "id": {
+       "type": "string"
+      },
+      "title": {
+       "type": "string"
+      },
+      "done": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "total": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "state": {
+       "enum": [
+        "running",
+        "done",
+        "failed"
+       ]
+      },
+      "error": {
+       "type": "string"
+      }
+     }
+    }
+   }
+  },
+  "config": {
+   "description": "Kalino's settings as the core keeps them (config.json, which only the core writes), each as it is now: the window shows them and changes them with configure, and the app that holds it applies its own two, listen_key and always_listen, and the language, from this message alone.",
+   "type": "object",
+   "required": [
+    "config"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "config": {
+     "type": "array",
+     "items": {
+      "$ref": "#/$defs/item"
+     }
+    },
+    "language": {
+     "type": "string",
+     "description": "the language Kalino speaks now, as its setting lang has it: the window and the app show it"
+    }
+   }
+  },
+  "setting": {
+   "description": "The name of one of Kalino's settings (config.json).",
+   "enum": [
+    "lang",
+    "records",
+    "listen_key",
+    "always_listen",
+    "fast",
+    "effort",
+    "steps"
+   ]
+  },
+  "item": {
+   "description": "One setting: its name, its title in the user's language, where the settings show it (the general ones, with the model in use, the voice or the records), the kind of value it takes, its value now and by default, a choice's choices and their names in the user's language (labels, in the same order), and a note when there is something to say of it (what it does, or why the last value given was not taken).",
+   "type": "object",
+   "required": [
+    "name",
+    "title",
+    "group",
+    "kind",
+    "value",
+    "default"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "name": {
+     "$ref": "#/$defs/setting"
+    },
+    "title": {
+     "type": "string"
+    },
+    "kind": {
+     "enum": [
+      "folder",
+      "keys",
+      "switch",
+      "choice"
+     ]
+    },
+    "group": {
+     "enum": [
+      "general",
+      "model",
+      "voice",
+      "records"
+     ]
+    },
+    "value": {
+     "$ref": "#/$defs/value"
+    },
+    "default": {
+     "$ref": "#/$defs/value"
+    },
+    "choices": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
+    "labels": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
+    "note": {
+     "type": "string"
+    }
+   }
+  },
+  "value": {
+   "description": "A setting's value: a folder's path or a choice (a string), a switch (true or false), or keys (this computer's key codes).",
+   "oneOf": [
+    {
+     "type": "string"
+    },
+    {
+     "type": "boolean"
+    },
+    {
+     "type": "array",
+     "items": {
+      "type": "integer",
+      "minimum": 0
+     }
+    }
+   ]
+  },
+  "event": {
+   "description": "What a window sends the core, through the agent's inbox, which numbers each (seq, from 1).",
+   "oneOf": [
+    {
+     "$ref": "#/$defs/use"
+    },
+    {
+     "$ref": "#/$defs/set"
+    },
+    {
+     "$ref": "#/$defs/login"
+    },
+    {
+     "$ref": "#/$defs/signin"
+    },
+    {
+     "$ref": "#/$defs/update"
+    },
+    {
+     "$ref": "#/$defs/say"
+    },
+    {
+     "$ref": "#/$defs/new"
+    },
+    {
+     "$ref": "#/$defs/retry"
+    },
+    {
+     "$ref": "#/$defs/configure"
+    }
+   ]
+  },
+  "settings": {
+   "description": "A provider's fields set, by name.",
+   "type": "object",
+   "additionalProperties": {
+    "type": "string"
+   }
+  },
+  "use": {
+   "description": "Use this provider from the next request on, with these fields set first.",
+   "type": "object",
+   "required": [
+    "kind",
+    "provider"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "const": "use"
+    },
+    "provider": {
+     "type": "string"
+    },
+    "set": {
+     "$ref": "#/$defs/settings"
+    },
+    "seq": {
+     "type": "integer"
+    }
+   }
+  },
+  "set": {
+   "description": "Set these fields of a provider; use it too where use is true.",
+   "type": "object",
+   "required": [
+    "kind",
+    "provider",
+    "set"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "const": "set"
+    },
+    "provider": {
+     "type": "string"
+    },
+    "set": {
+     "$ref": "#/$defs/settings"
+    },
+    "use": {
+     "type": "boolean"
+    },
+    "seq": {
+     "type": "integer"
+    }
+   }
+  },
+  "login": {
+   "description": "Sign in to this provider in the browser.",
+   "type": "object",
+   "required": [
+    "kind",
+    "provider"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "const": "login"
+    },
+    "provider": {
+     "type": "string"
+    },
+    "seq": {
+     "type": "integer"
+    }
+   }
+  },
+  "signin": {
+   "description": "The browser's answer to a sign-in, its query as it came back.",
+   "type": "object",
+   "required": [
+    "kind",
+    "query"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "const": "signin"
+    },
+    "query": {
+     "type": "object",
+     "additionalProperties": {
+      "type": "string"
+     }
+    },
+    "seq": {
+     "type": "integer"
+    }
+   }
+  },
+  "update": {
+   "description": "Put the newest version of Kalino in place, as kalino update does.",
+   "type": "object",
+   "required": [
+    "kind"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "const": "update"
+    },
+    "seq": {
+     "type": "integer"
+    }
+   }
+  },
+  "say": {
+   "description": "Words the user typed to Kalino, taken as words said.",
+   "type": "object",
+   "required": [
+    "kind",
+    "text"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "const": "say"
+    },
+    "text": {
+     "type": "string",
+     "minLength": 1
+    },
+    "seq": {
+     "type": "integer"
+    }
+   }
+  },
+  "stop": {
+   "description": "Stop what is under way, as Esc does.",
+   "type": "object",
+   "required": [
+    "kind"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "const": "stop"
+    }
+   }
+  },
+  "new": {
+   "description": "Begin a new conversation.",
+   "type": "object",
+   "required": [
+    "kind"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "const": "new"
+    },
+    "seq": {
+     "type": "integer"
+    }
+   }
+  },
+  "quit": {
+   "description": "Quit Kalino.",
+   "type": "object",
+   "required": [
+    "kind"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "const": "quit"
+    }
+   }
+  },
+  "inbox": {
+   "description": "The inbox's answer to GET /inbox?after=N: the events after N and the last one's number.",
+   "type": "object",
+   "required": [
+    "seq",
+    "events"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "seq": {
+     "type": "integer"
+    },
+    "events": {
+     "type": "array",
+     "items": {
+      "$ref": "#/$defs/event"
+     }
+    }
+   }
+  },
+  "hostEvent": {
+   "description": "What a window asks of the app that holds it, done there and not sent to the core: stop what is under way (as Esc does, which the core hears), quit Kalino (the core ends with the app), hide the window or minimize it, show it docked or large, and choose a folder for a setting.",
+   "oneOf": [
+    {
+     "$ref": "#/$defs/stop"
+    },
+    {
+     "$ref": "#/$defs/quit"
+    },
+    {
+     "$ref": "#/$defs/hide"
+    },
+    {
+     "$ref": "#/$defs/minimize"
+    },
+    {
+     "$ref": "#/$defs/layout"
+    },
+    {
+     "$ref": "#/$defs/permissions"
+    },
+    {
+     "$ref": "#/$defs/listen"
+    },
+    {
+     "$ref": "#/$defs/drag"
+    },
+    {
+     "$ref": "#/$defs/folder"
+    }
+   ]
+  },
+  "hide": {
+   "description": "Hide the window (its close button); the menu bar or the tray shows it again.",
+   "type": "object",
+   "required": [
+    "kind"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "const": "hide"
+    }
+   }
+  },
+  "folder": {
+   "description": "Choose the folder a setting holds (a folder setting, name) in the system's folder chooser, opened at the one it has now (at): the app sends the folder chosen to the core as that setting's value (configure), and nothing when the user cancels.",
+   "type": "object",
+   "required": [
+    "kind",
+    "name"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "const": "folder"
+    },
+    "name": {
+     "$ref": "#/$defs/setting"
+    },
+    "at": {
+     "type": "string"
+    }
+   }
+  },
+  "minimize": {
+   "description": "Minimize the window to the Dock or the taskbar; the menu bar or the tray shows it again too.",
+   "type": "object",
+   "required": [
+    "kind"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "const": "minimize"
+    }
+   }
+  },
+  "layout": {
+   "description": "Show the window docked at the side of the screen (panel) or as a large window that can be resized (window).",
+   "type": "object",
+   "required": [
+    "kind",
+    "as"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "const": "layout"
+    },
+    "as": {
+     "enum": [
+      "panel",
+      "window"
+     ]
+    }
+   }
+  },
+  "hostMessage": {
+   "description": "What the app that holds the window tells it on its own: which view to show (its menu's Settings… opens the settings), the permissions still missing, whether the user is heard (now, all the time) and by which keys, and whether the core it started is running, with the last lines that core printed.",
+   "type": "object",
+   "required": [
+    "host"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "host": {
+     "type": "object",
+     "additionalProperties": false,
+     "minProperties": 1,
+     "properties": {
+      "view": {
+       "enum": [
+        "conversation",
+        "settings"
+       ]
+      },
+      "layout": {
+       "enum": [
+        "panel",
+        "window"
+       ],
+       "description": "how the app shows the window now: docked at the side of the screen, or large"
+      },
+      "permissions": {
+       "type": "object",
+       "required": [
+        "missing"
+       ],
+       "additionalProperties": false,
+       "properties": {
+        "missing": {
+         "type": "array",
+         "items": {
+          "$ref": "#/$defs/permission"
+         }
+        }
+       }
+      },
+      "listening": {
+       "type": "boolean",
+       "description": "whether any sound of the microphone reaches the core now, for whatever reason (all the time or for now): what the window's microphone shows; true whenever always is"
+      },
+      "always": {
+       "type": "boolean",
+       "description": "whether the user is heard all the time, with no key; listening is true then too"
+      },
+      "keys": {
+       "type": "string",
+       "description": "the shortcut that starts and stops listening, in the user's language"
+      },
+      "core": {
+       "type": "object",
+       "description": "whether the core the app started is running, and the last lines it printed (newest last), shown in the settings when it is not",
+       "required": [
+        "running",
+        "lines"
+       ],
+       "additionalProperties": false,
+       "properties": {
+        "running": {
+         "type": "boolean"
+        },
+        "lines": {
+         "type": "array",
+         "maxItems": 20,
+         "items": {
+          "type": "string"
+         }
+        }
+       }
+      }
+     },
+     "allOf": [
+      {
+       "if": {
+        "required": [
+         "always",
+         "listening"
+        ],
+        "properties": {
+         "always": {
+          "const": true
+         }
+        }
+       },
+       "then": {
+        "properties": {
+         "listening": {
+          "const": true
+         }
+        }
+       }
+      }
+     ]
+    }
+   }
+  },
+  "permission": {
+   "description": "A permission the Mac asks the user for in System Settings > Privacy & Security: Screen Recording (to see the screen), Accessibility (to click, type and read the focused window), Input Monitoring (to notice the user's own typing and Esc), Microphone (to hear the user).",
+   "enum": [
+    "screen",
+    "accessibility",
+    "input",
+    "microphone"
+   ]
+  },
+  "permissions": {
+   "description": "Open the page of System Settings where this permission is given, asking for it first where the Mac asks.",
+   "type": "object",
+   "required": [
+    "kind",
+    "open"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "const": "permissions"
+    },
+    "open": {
+     "$ref": "#/$defs/permission"
+    }
+   }
+  },
+  "listen": {
+   "description": "Hear the user now, or hear nothing at all: off stops every hearing, all the time included, and the microphone gives the core only silence until the user turns hearing on again.",
+   "type": "object",
+   "required": [
+    "kind",
+    "on"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "const": "listen"
+    },
+    "on": {
+     "type": "boolean"
+    }
+   }
+  },
+  "drag": {
+   "description": "Move the window with the pointer, from the press on its head that asks it until the button comes up (a window docked at the side of the screen has no title bar to move it by).",
+   "type": "object",
+   "required": [
+    "kind"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "const": "drag"
+    }
+   }
+  },
+  "retry": {
+   "description": "Download the voice models again, after a download failed.",
+   "type": "object",
+   "required": [
+    "kind"
+   ],
+   "additionalProperties": false,
+   "properties": {
+    "kind": {
+     "const": "retry"
+    },
+    "seq": {
+     "type": "integer"
+    }
+   }
+  },
+  "configure": {
+   "description": "Set one of Kalino's settings to this value, or put it back to its default (reset): the core checks it, keeps it in config.json and sends the settings again (config), with a note on the item when the value was not taken.",
+   "type": "object",
+   "required": [
+    "kind",
+    "name"
+   ],
+   "additionalProperties": false,
+   "oneOf": [
+    {
+     "required": [
+      "value"
+     ]
+    },
+    {
+     "required": [
+      "reset"
+     ]
+    }
+   ],
+   "properties": {
+    "kind": {
+     "const": "configure"
+    },
+    "name": {
+     "$ref": "#/$defs/setting"
+    },
+    "value": {
+     "$ref": "#/$defs/value"
+    },
+    "reset": {
+     "const": true
+    },
+    "seq": {
+     "type": "integer"
+    }
+   }
+  }
+ }
+}

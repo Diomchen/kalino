@@ -7,7 +7,7 @@ description = "The core's side of the desktops Kalino drives: an agent over HTTP
 
 [dependencies]
 kalino-voice = { path = "../voice" }          # where an install keeps what goes with the program (install)
-kalino-agent-core = { path = "../agent" }
+kalino-wire = { path = "../wire" }
 kalino-base = { path = "../base" }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 
@@ -15,4 +15,6 @@ serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 libc = "0.2"
 
 [dev-dependencies]
+# The agents' own API with its fake desktop and its server, for the tests of the core's side against a real agent.
+kalino-agent-core = { path = "../agent" }
 png = "0.18"

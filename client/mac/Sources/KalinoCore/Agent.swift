@@ -17,8 +17,9 @@ public protocol Desktop: AnyObject {
     func windows() -> [[String: Any]]
     /// The focused window's id ("" when no window has the focus) and the frontmost app's name.
     func focus() -> (window: String, app: String)
-    /// The focused window's controls: [{"ref", "role", "label", "value", "frame", "actions", "selected"}].
-    func elements() -> [[String: Any]]
+    /// The front window's controls as the model is shown them beside each screenshot (Controls.answer): {"elements":
+    /// [{"ref", "role", "label", "value", "selected", "frame"}], "elements_partial": true when cut short}.
+    func elements() -> [String: Any]
     /// The controls at a point of the screen (in points), the deepest first, up to their window: [[role, name]];
     /// none when the desktop cannot read them.
     func controls(x: Double, y: Double) -> [[String]]
@@ -44,13 +45,17 @@ public protocol Desktop: AnyObject {
     func open(_ url: String) -> Bool
 }
 
-/// Whether the microphone reaches the host: while the user has asked to be heard (the talk shortcut or the menu, on
-/// a Mac) or all the time ("always"). Otherwise /mic carries silence: the stream stays open and no words reach the
-/// core, so talk not meant for it (someone else in the room) goes nowhere.
+/// Whether the microphone reaches the host: while the user has asked to be heard for now (the talk shortcut, the menu
+/// or the window's microphone, on a Mac) or all the time ("always"). Otherwise /mic carries silence: the stream stays
+/// open and no words reach the core, so talk not meant for it (someone else in the room) goes nowhere. What the window
+/// and the menu show as listening is whether it hears (protocol/schema.json, host.listening): true whenever all the
+/// time is; and listen(false) hears nothing at all, all the time included, until the user turns hearing on again,
+/// which hears all the time again where the setting has it.
 public final class Ear {
     private let lock = NSLock()
     private var on = false
     private var all: Bool
+    private var kept: Bool                      // all the time as the setting has it, which listen(true) goes back to
     private var askedAt = -Double.infinity      // when the user last asked to be heard
     private let clock: () -> Double
 
@@ -59,26 +64,33 @@ public final class Ear {
 
     public init(always: Bool, clock: @escaping () -> Double = { ProcessInfo.processInfo.systemUptime }) {
         all = always
+        kept = always
         self.clock = clock
     }
 
-    /// The user has asked to be heard.
+    /// The user has asked to be heard for now: until the request ends (stop), or they stop hearing (listen).
     public var listening: Bool {
-        get { lock.withLock { on } }
-        set {
-            lock.withLock {
-                if newValue && !on {
-                    askedAt = clock()
-                }
-                on = newValue
-            }
-            changed?()
-        }
+        lock.withLock { on }
     }
 
-    /// Stops hearing the user, unless they asked to be heard within the last `within` seconds: the host's stop a
-    /// while after a finished sentence does not cut short the next request, begun meanwhile.
-    public func stop(unlessAskedWithin within: Double) {
+    /// Hear the user now, or nothing at all (protocol/schema.json, listen): on, they are heard for now, and all the
+    /// time again where the setting has it; off, every hearing stops, all the time included, and the microphone gives
+    /// the core only silence until the user turns hearing on again (here, or all the time).
+    public func listen(_ yes: Bool) {
+        lock.withLock {
+            if yes && !on {
+                askedAt = clock()
+            }
+            on = yes
+            all = yes && kept
+        }
+        changed?()
+    }
+
+    /// Hearing for now ends (Esc, the stop of what is under way, the core once a sentence is finished), unless the user
+    /// asked to be heard within the last `within` seconds: the host's stop a while after a finished sentence does not
+    /// cut short the next request, begun meanwhile. All the time stays as it is.
+    public func stop(unlessAskedWithin within: Double = 0) {
         let stopped = lock.withLock {
             guard on, clock() - askedAt >= within else {
                 return false
@@ -91,17 +103,34 @@ public final class Ear {
         }
     }
 
-    /// Heard all the time, asked or not.
+    /// The setting: whether the user is to be heard all the time, which the microphone turned on again goes back to;
+    /// whatever is heard now. A setting that comes again is checked against this, never against `always`: else the
+    /// microphone turned off would be opened again.
+    public var setting: Bool {
+        lock.withLock { kept }
+    }
+
+    /// Heard all the time, asked or not; set (the setting), hearing for now stays as it is.
     public var always: Bool {
         get { lock.withLock { all } }
         set {
-            lock.withLock { all = newValue }
+            lock.withLock {
+                all = newValue
+                kept = newValue
+            }
             changed?()
         }
     }
 
+    /// Whether any sound of the microphone reaches the host now: heard for now, or all the time.
     public var hears: Bool {
         lock.withLock { on || all }
+    }
+
+    /// What the window is told of it (protocol/schema.json, host): whether it hears now, and whether all the time, read
+    /// together.
+    public var told: (listening: Bool, always: Bool) {
+        lock.withLock { (on || all, all) }
     }
 
     /// A piece of the microphone as it goes to the host: itself while heard, else silence as long.
@@ -286,7 +315,8 @@ public final class Agent {
     /// without).
     public static let routes = ["POST /run", "GET /observe", "GET /watch", "GET /settled", "GET /focus", "GET /element",
                                 "GET /near", "GET /user", "GET /esc", "GET /health", "GET /mic", "GET /state",
-                                "GET /listen", "POST /listen", "GET /inbox", "POST /signin", "POST /show"]
+                                "GET /listen", "POST /listen", "GET /inbox", "POST /signin", "POST /show",
+                                "GET /elements"]
     let desktop: Desktop
     public let hand = Hand()
     public let ear = Ear(always: true)        // a Mac's menu bar sets it from the user's choice (MenuBar)
@@ -379,6 +409,11 @@ public final class Agent {
                 }
             case ("GET", "/settled"):
                 return .ok(rested())
+            case ("GET", "/elements"):                  // the controls with no picture: what a wait polls
+                return .ok(locked {
+                    let f = desktop.focus()
+                    return desktop.elements().merging(["focused": f.window, "frontmost": f.app]) { a, _ in a }
+                })
             case ("GET", "/focus"):
                 let f = locked { desktop.focus() }
                 return .ok(["window": f.window, "app": f.app])
@@ -431,7 +466,7 @@ public final class Agent {
                 if let within = Wire.number(body["unless_within"]), !Wire.flag(body["on"]) {
                     ear.stop(unlessAskedWithin: within)
                 } else {
-                    ear.listening = Wire.flag(body["on"])
+                    ear.listen(Wire.flag(body["on"]))
                 }
                 return .ok(ear.state())
             case ("GET", "/inbox"):
@@ -464,6 +499,9 @@ public final class Agent {
             if case .bad = e {
                 return .json(["ok": false, "error": e.description], status: 400)
             }
+            if case .stale = e {
+                return .ok(["ok": false, "stale": true, "error": e.description])
+            }
             return .ok(["ok": false, "error": e.description])
         } catch {
             return .ok(["ok": false, "error": "\(error)"])
@@ -490,6 +528,12 @@ public final class Agent {
         return try body()
     }
 
+    /// The list of controls a reading reads beside its picture (reading), once `done`.
+    private final class Listed {
+        let done = DispatchGroup()
+        var read: [String: Any] = [:]
+    }
+
     private func redrawCount() -> Int {
         desktop.redraws?.now.count ?? 0
     }
@@ -504,6 +548,16 @@ public final class Agent {
             shows = redrawCount()
             frame = try desktop.grab()
         }
+        // the list read while the picture is made, as Linux's agent reads it: the answer waits for the longer of both
+        let listed = Listed()
+        if elements {
+            listed.done.enter()
+            DispatchQueue.global(qos: .userInitiated).async { [desktop] in
+                listed.read = desktop.elements()
+                listed.done.leave()
+            }
+        }
+        defer { listed.done.wait() }                    // read to its end however this ends: no other reading meanwhile
         state.lock()
         seen = (frame!, shows)
         state.unlock()
@@ -527,7 +581,8 @@ public final class Agent {
                    "windows": desktop.windows(), "picture_ms": millis(t1 - t0),
                    "clock": wallClock(), "tz": TimeZone.current.identifier]) { a, _ in a }
         if elements {
-            out["elements"] = desktop.elements()
+            listed.done.wait()
+            out.merge(listed.read) { a, _ in a }
         }
         out["ms"] = millis(monotonic() - t0)
         return out
@@ -664,7 +719,7 @@ public final class Agent {
         defer { lock.unlock() }
         _ = rested()                             // a screen still coming to rest after a look: that ends first
         if Wire.flag(req["look"]) && watch == 0 {
-            return try actAndLook(action, ask: PictureAsk(req))
+            return try actAndLook(action, ask: PictureAsk(req), elements: Wire.flag(req["elements"]))
         }
         let settle = Wire.flag(req["settle"])
         var before: Frame?
@@ -701,7 +756,7 @@ public final class Agent {
     /// Run an action and look at the screen as soon as it has taken effect: once it has changed and held still
     /// for Timing.lookRest, or not changed for Timing.lookNoChange. A thread goes on watching until the screen
     /// comes to rest, and /settled says whether it moved on from the look. Called holding the lock.
-    func actAndLook(_ action: Action?, ask: PictureAsk) throws -> [String: Any] {
+    func actAndLook(_ action: Action?, ask: PictureAsk, elements: Bool = false) throws -> [String: Any] {
         let t0 = monotonic()
         let count = redrawCount()
         let before = try desktop.grab()
@@ -715,7 +770,7 @@ public final class Agent {
         let waited = try r.until(rest: Timing.lookRest, noChange: Timing.lookNoChange, longest: Timing.longest)
         let look = r.latest                      // small changes too: a ticked box, a digit typed
         let (grabs, changed) = (r.grabs, r.changed)
-        let reading = try self.reading(look, seen: r.seen, ask: ask, elements: false)
+        let reading = try self.reading(look, seen: r.seen, ask: ask, elements: elements)
         let watching = Resting()
         state.lock()
         resting = watching

@@ -1,4 +1,5 @@
 #if os(macOS)
+import AppKit
 import ApplicationServices
 import AVFoundation
 import CoreGraphics
@@ -52,6 +53,24 @@ public enum Permissions {
         }
     }
 
+    /// Where System Settings gives each permission (keys of `uses`).
+    static let pages = ["screen": "Privacy_ScreenCapture", "accessibility": "Privacy_Accessibility",
+                        "input": "Privacy_ListenEvent", "microphone": "Privacy_Microphone"]
+
+    /// The page of System Settings where a permission (a key of `uses`) is given, asked for first where the Mac asks
+    /// (the microphone the first time: its own prompt, in place of the page). On the main thread.
+    public static func open(_ key: String) {
+        guard let page = pages[key],
+              let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?" + page) else {
+            return
+        }
+        request([key])                           // puts the app in the page's list, to be switched on there
+        if key == "microphone", AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            return
+        }
+        NSWorkspace.shared.open(url)
+    }
+
     /// Print each permission and whether it is granted; true when all are. It asks for none: what waits for them looks
     /// again and again.
     @discardableResult
@@ -62,7 +81,7 @@ public enum Permissions {
         }
         let gaps = missing(s)
         if !gaps.isEmpty {
-            print(Lang.tr("Missing: grant them in System Settings > Privacy & Security, then start kalino-agent again."))
+            print(Lang.tr("Missing permissions"))
         }
         return gaps.isEmpty
     }

@@ -1,0 +1,7 @@
+{
+ "kind": "use",
+ "provider": "deepseek",
+ "set": {
+  "model": "deepseek-flash"
+ }
+}

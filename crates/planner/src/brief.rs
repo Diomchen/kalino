@@ -9,13 +9,14 @@ use kalino_base::exceptions::Exception;
 use kalino_base::frames::{data_url, picture_size, shrunk};
 use kalino_base::lang;
 use kalino_base::lexicon::{button_said, step_words};
-use kalino_base::protocol::{period, step_parts, CheckDone, CheckYes, Decision, Json, Observation, Plan, Record, Step,
-                            Words, RAN_IN_PART};
-use kalino_base::protocol::{not_known, not_known_of, ran_in_part, ran_in_part_of, Since};
+use kalino_base::protocol::{period, step_parts, CheckDone, CheckYes, Decision, Element, Json, Observation, Plan, Record,
+                            Step, Words, RAN_IN_PART};
+use kalino_base::protocol::{not_known, not_known_of, ran_in_part, ran_in_part_of, Since, CONTROL, REF, ROLE, UNTIL};
 use kalino_base::py;
 use kalino_models::api::{self, ApiError};
 use kalino_models::chatgpt::APP_NAME;
 use kalino_models::reply::CUT_SHORT;
+use kalino_wire::controls::{secret, ELEMENTS};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt;
@@ -670,11 +671,13 @@ pub struct Heard {
     pub first: i64,
     pub said: Vec<Words>,
     pub partial: bool,
+    /// partial, its words held still (Plan's held): laid out as they are, with no word that more is coming
+    pub held: bool,
 }
 
 impl Heard {
     pub fn of(req: &Plan) -> Heard {
-        Heard { first: req.first, partial: req.partial,
+        Heard { first: req.first, partial: req.partial, held: req.partial && req.held,
                 said: req.transcript.iter().map(|w| Words { text: w.text.trim().to_string(), typed: w.typed }).collect() }
     }
 
@@ -733,10 +736,13 @@ pub fn laid_out(heard: &[Heard], spoken: bool, regroup: &str) -> Vec<String> {
             if new {
                 let head = if spoken && !w.typed { OVERHEARD } else if !lines.is_empty() || told.is_some() {
                     "New instruction: " } else { "Instruction: " };
-                lines.push(format!("{head}{said}{}", if coming { format!("\n{STILL_SPEAKING}") } else { String::new() }));
+                let still = coming && !h.held;
+                lines.push(format!("{head}{said}{}", if still { format!("\n{STILL_SPEAKING}") } else { String::new() }));
             } else if came.contains(&n) && !whole.contains(&n) && Some((said.clone(), coming)) != was {
                 let head = if spoken { OVERHEARD } else { "Instruction: " };
-                let mark = if coming || was.as_ref().is_some_and(|w| w.1) {
+                let mark = if coming && h.held {
+                    String::new()
+                } else if coming || was.as_ref().is_some_and(|w| w.1) {
                     format!("\n{}", if coming { STILL_SPEAKING } else { DONE_SPEAKING })
                 } else {
                     String::new()
@@ -748,12 +754,6 @@ pub fn laid_out(heard: &[Heard], spoken: bool, regroup: &str) -> Vec<String> {
         told = Some(told.unwrap_or(0).max(h.upto()));
     }
     out
-}
-
-/// Whether a reply given while the user speaks changes nothing on the screen: the next request asks again with the
-/// words heard by then in place of these, so it joins no conversation.
-pub fn only_waits(req: &Plan, d: &Decision) -> bool {
-    req.partial && (d.kind != "act" || d.step.as_ref().map_or(true, |s| s.kind == "wait"))
 }
 
 /// Whether a turn planned from words still being spoken (`planned`) is spoken over in `now`: the utterance it was
@@ -778,12 +778,14 @@ pub const COMPUTERS: &[(&str, &str)] = &[("macOS", "this Mac (macOS)"), ("Window
     ("Linux", "this Linux computer")];
 
 /// The computer a planner drives, as its agent says in /health: its platform ("" where none says), whether the
-/// agent opens apps by name, and the user's own shortcuts there.
+/// agent opens apps by name, the user's own shortcuts there, and whether the agent reads the front window's controls
+/// (the list beside each screenshot, and the fields that name a control in it).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Machine {
     pub platform: String,
     pub apps: bool,
     pub shortcuts: Vec<Shortcut>,
+    pub controls: bool,
 }
 
 /// A key combination the user set for their own use, as the agent says in /health: its keys as a combo is written
@@ -1005,6 +1007,250 @@ pub fn open_app(args: &Json) -> Option<Step> {
                                           .unwrap_or_default(), ..Step::default() })
 }
 
+// ------------------------------------------------------------------------------------------ the controls listed
+
+/// The most characters of a control's label or value the list gives.
+pub const SAID_MOST: usize = 80;
+/// What the list beside a screenshot is, its first line.
+pub const CONTROLS_TEXT: &str = "Controls in this screenshot, by number:";
+/// Its last line, when the screen has more controls than it holds.
+pub const MORE_CONTROLS: &str = "The screen has more controls than this list holds.";
+/// What goes beside a screenshot in place of its list where that list is the one beside the screenshot before it
+/// (same_controls).
+pub const SAME_CONTROLS: &str = "Controls in this screenshot: the same list as beside the screenshot before, with the \
+    same numbers.";
+/// What a field that names a control by its number is, as each provider's description of it says.
+pub const CONTROL_TEXT: &str = "the number of a control in the list beside the latest screenshot, in place of a point";
+/// What a typing's field that names a control is: the text field it types into.
+pub const TYPE_CONTROL_TEXT: &str = "the number of the text field in the list beside the latest screenshot that the \
+    text goes into, clicked first; left out, the text goes where the keyboard is";
+/// What a wait's fields that name a control are.
+pub const UNTIL_TEXT: &str = "the label of a control: the wait ends as soon as one with that label is on the screen; \
+    \"\" for none";
+pub const ROLE_TEXT: &str = "the role of that control, in the list's words; \"\" for any";
+
+/// The roles the agents name controls by (the Mac's AX names, AT-SPI's on Linux and Windows) in the list's words.
+/// One that is not here is said as its name has it: an AX name in words of its own (AXColorWell: "color well").
+const ROLE_WORDS: &[(&str, &str)] = &[
+    ("AXButton", "button"), ("AXCheckBox", "check box"), ("AXRadioButton", "radio button"),
+    ("AXTextField", "text field"), ("AXSecureTextField", "password field"), ("AXTextArea", "text area"),
+    ("AXSearchField", "search field"), ("AXComboBox", "combo box"), ("AXPopUpButton", "pop-up button"),
+    ("AXMenuButton", "menu button"), ("AXMenuItem", "menu item"), ("AXMenuBarItem", "menu"), ("AXLink", "link"),
+    ("AXTab", "tab"), ("AXTabButton", "tab"),
+    ("AXRow", "row"), ("AXCell", "cell"), ("AXStaticText", "text"), ("AXImage", "image"), ("AXSlider", "slider"),
+    ("AXIncrementor", "stepper"), ("AXDisclosureTriangle", "disclosure triangle"), ("AXSwitch", "switch"),
+    ("AXHeading", "heading"), ("AXList", "list"), ("AXTable", "table"), ("AXOutline", "outline"),
+    ("push button", "button"), ("toggle button", "toggle button"), ("entry", "text field"),
+    ("password text", "password field"), ("page tab", "tab"), ("check menu item", "menu item"),
+    ("radio menu item", "menu item"), ("spin button", "stepper"), ("table cell", "cell"), ("label", "text"),
+];
+
+/// A control's role in the list's words.
+pub fn role_words(role: &str) -> String {
+    if let Some((_, said)) = ROLE_WORDS.iter().find(|(name, _)| *name == role) {
+        return said.to_string();
+    }
+    let Some(bare) = role.strip_prefix("AX").filter(|b| b.starts_with(|c: char| c.is_ascii_uppercase())) else {
+        return role.trim().to_lowercase();
+    };
+    let mut out = String::new();
+    for c in bare.chars() {
+        if c.is_ascii_uppercase() && !out.is_empty() {
+            out.push(' ');
+        }
+        out.push(c.to_ascii_lowercase());
+    }
+    out
+}
+
+/// A control's label or value as the list gives it: its first SAID_MOST characters on one line, in quotes.
+fn quoted(text: &str) -> String {
+    let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cut: String = one.chars().take(SAID_MOST).collect();
+    let cut = if cut.chars().count() < one.chars().count() { format!("{cut}…") } else { cut };
+    serde_json::to_string(&cut).unwrap_or_default()
+}
+
+/// What a control says of itself in the list: its label, and its value (none for a password field).
+fn said_of(e: &Element) -> (&str, &str) {
+    (e.label.trim(), if secret(&e.role) { "" } else { e.value.trim() })
+}
+
+/// The controls of the list beside a screenshot, in the order the agent read them, each numbered by its place (from 1):
+/// those that say something (a label or a value) whose frame lies on the screen, at most ELEMENTS (the agents' cap on
+/// the list they read). The one list
+/// every provider is shown, and the one a control's number is found in (found_controls).
+pub fn controls(obs: &Observation) -> Vec<&Element> {
+    listable(obs).take(ELEMENTS).collect()
+}
+
+/// The controls of a screenshot the list may hold, before it is cut at ELEMENTS (controls).
+fn listable(obs: &Observation) -> impl Iterator<Item = &Element> {
+    let (w, h) = (obs.screen.width.f(), obs.screen.height.f());
+    obs.elements.iter().filter(move |e| {
+        let (label, value) = said_of(e);
+        let on = e.frame.as_ref().is_some_and(|f| {
+            let (x, y) = f.center();
+            f.w.f() > 0.0 && f.h.f() > 0.0 && (0.0..w).contains(&x) && (0.0..h).contains(&y)
+        });
+        on && !(label.is_empty() && value.is_empty())
+    })
+}
+
+/// The list's text beside a screenshot ("" with no controls): what it is, a control a line (its number, its role in
+/// plain words, its label, its value where that says more, and whether it is selected), and a last line where the
+/// screen has more controls than it holds. A password field's value is never in it.
+pub fn controls_text(obs: &Observation) -> String {
+    let listed = controls(obs);
+    if listed.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec![CONTROLS_TEXT.to_string()];
+    for (n, e) in listed.iter().enumerate() {
+        let (label, value) = said_of(e);
+        let mut line = format!("[{}] {}", n + 1, role_words(&e.role));
+        if !label.is_empty() {
+            line += &format!(" {}", quoted(label));
+        }
+        if !value.is_empty() && value != label {
+            line += &format!(" = {}", quoted(value));
+        }
+        if e.selected {
+            line += " (selected)";
+        }
+        lines.push(line);
+    }
+    if obs.elements_partial || listable(obs).nth(ELEMENTS).is_some() {
+        lines.push(MORE_CONTROLS.to_string());
+    }
+    lines.join("\n")
+}
+
+/// Whether a message's part is the list of controls beside a screenshot (controls_text).
+fn is_controls(v: &Value) -> bool {
+    v.get("text").and_then(Value::as_str).is_some_and(|t| t.starts_with(CONTROLS_TEXT))
+}
+
+/// Messages without the lists of controls beside their screenshots: a list is for the screenshot it came with alone,
+/// and the conversation keeps it only beside the latest one (whatever the provider's messages look like).
+pub fn without_controls(messages: &[Value]) -> Vec<Value> {
+    fn strip(v: &Value) -> Value {
+        match v {
+            Value::Array(items) => Value::Array(items.iter().filter(|i| !is_controls(i)).map(strip).collect()),
+            Value::Object(m) => Value::Object(m.iter().map(|(k, v)| (k.clone(), strip(v))).collect()),
+            other => other.clone(),
+        }
+    }
+    messages.iter().map(strip).collect()
+}
+
+/// What goes beside the next screenshot of a conversation that keeps every list it was given (a format's append_only):
+/// `list` (controls_text), or SAME_CONTROLS where the turn before ended with that same list beside its screenshot,
+/// given there or said there to be the same again. `turns` are the turns' messages, oldest first.
+pub fn same_controls<'a>(list: &'a str, turns: &[&[Value]]) -> &'a str {
+    fn said(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Array(items) => items.iter().for_each(|i| said(i, out)),
+            Value::Object(m) => match m.get("text").and_then(Value::as_str) {
+                Some(t) if t.starts_with(CONTROLS_TEXT) || t == SAME_CONTROLS => out.push(t.to_string()),
+                _ => m.values().for_each(|v| said(v, out)),
+            },
+            _ => {}
+        }
+    }
+    if list.is_empty() {
+        return list;
+    }
+    for messages in turns.iter().rev() {
+        let mut lists = Vec::new();
+        messages.iter().for_each(|m| said(m, &mut lists));
+        match lists.last().map(String::as_str) {
+            Some(SAME_CONTROLS) => continue,                // the same as the one before it: look there
+            Some(last) if last == list => return SAME_CONTROLS,
+            _ => return list,                               // another list, or none beside that screenshot
+        }
+    }
+    list
+}
+
+/// The control a call names by its number in the list beside the screenshot (CONTROL), however the model wrote the
+/// number (Qwen's parameters come as text).
+pub fn control_of(args: &Json) -> Option<i64> {
+    let n = number(args.get(CONTROL).filter(|v| !v.is_null()), f64::NAN);
+    (n.is_finite() && n.fract() == 0.0).then_some(n as i64)
+}
+
+/// A click on the control of the list numbered `n` (found_controls finds it); with no number, a click on nothing, which
+/// the runtime refuses (protocol's NO_TARGET).
+pub fn click_on(n: Option<i64>, button: &str, count: i64) -> Step {
+    let mut args = Json::new();
+    if let Some(n) = n {
+        args.insert(CONTROL.into(), json!(n));
+    }
+    args.insert("button".into(), json!(button));
+    args.insert("count".into(), json!(count));
+    Step { kind: "click".into(), args, ..Step::default() }
+}
+
+/// A typing of `text`, into the text field of the list numbered `n` where a call names one: that field is clicked
+/// first, and the text typed where the click put the keyboard.
+pub fn typed_into(text: &str, n: Option<i64>) -> Vec<Step> {
+    let typing = Step { kind: "type".into(), args: Json::from_iter([("text".to_string(), json!(text))]),
+                        ..Step::default() };
+    match n {
+        Some(n) => vec![click_on(Some(n), "left", 1), typing],
+        None => vec![typing],
+    }
+}
+
+/// A step's control, by its number (CONTROL), found in `listed` (controls: the list that went with the screenshot the
+/// model saw), every part of a sequence alike: a click gets the middle of the control's frame as read then, its label
+/// as its name (what the runtime checks and aims by) and, for a left or right click of one or two, its ref (REF), which
+/// the agent clicks by. A number the list does not have stays as it is, with no point and no name: the runtime stops
+/// the batch there (protocol's NO_CONTROL).
+pub fn found_controls(step: Step, listed: &[&Element]) -> Step {
+    if step.kind == "seq" {
+        let Some(Value::Array(parts)) = step.args.get("steps") else { return step };
+        let parts: Vec<Value> = parts.iter().map(|p| {
+            let args = p.get("args").and_then(Value::as_object).cloned().unwrap_or_default();
+            let mut out = p.clone();
+            out["args"] = Value::Object(found_control(&p.get("kind").map_or(String::new(), py::str_of), args, listed));
+            out
+        }).collect();
+        let mut args = step.args.clone();
+        args.insert("steps".into(), Value::Array(parts));
+        return Step { args, ..step };
+    }
+    let args = found_control(&step.kind, step.args.clone(), listed);
+    Step { args, ..step }
+}
+
+/// One step's arguments with the control it names found (found_controls).
+fn found_control(kind: &str, mut args: Json, listed: &[&Element]) -> Json {
+    let Some(n) = args.get(CONTROL).and_then(Value::as_i64) else { return args };
+    let Some(e) = usize::try_from(n).ok().filter(|n| *n >= 1).and_then(|n| listed.get(n - 1)) else {
+        for k in ["x", "y", "name"] {
+            args.shift_remove(k);
+        }
+        return args;
+    };
+    args.shift_remove(CONTROL);
+    if let Some((x, y)) = e.frame.map(|f| f.center()) {
+        args.insert("x".into(), json!(round_even(x)));
+        args.insert("y".into(), json!(round_even(y)));
+    }
+    let name = e.called();
+    if !name.is_empty() {
+        args.insert("name".into(), json!(name));
+    }
+    let button = args.get("button").and_then(Value::as_str).unwrap_or("left");
+    let count = args.get("count").and_then(Value::as_i64).unwrap_or(1);
+    if kind == "click" && (button == "left" || button == "right") && (1..=2).contains(&count) && !e.r#ref.is_empty() {
+        args.insert(REF.into(), json!(e.r#ref));
+    }
+    args
+}
+
 /// The screenshot as a data URL, shrunk to `width` when it is wider (0: as it is).
 pub fn picture(observation: &Observation, width: usize) -> Result<String, String> {
     let url = data_url(observation)?;
@@ -1049,6 +1295,24 @@ pub fn wait_seconds(v: Option<&Value>) -> f64 {
     if n > 0.0 { n } else { 0.0 }
 }
 
+/// A wait's arguments from a call's fields, for every provider: its seconds (wait_seconds), and where it names a
+/// control by its label, that label and the role given with it. A wait for a control that says no seconds waits as
+/// long as one may.
+pub fn waited(seconds: Option<&Value>, until: Option<&Value>, role: Option<&Value>) -> Json {
+    let text = |v: Option<&Value>| v.filter(|v| !v.is_null()).map_or(String::new(), py::str_of).trim().to_string();
+    let (until, role) = (text(until), text(role));
+    let given = seconds.filter(|v| !v.is_null());
+    let seconds = if given.is_none() && !until.is_empty() { LONGEST_WAIT } else { wait_seconds(given) };
+    let mut args = Json::from_iter([("seconds".to_string(), json!(seconds))]);
+    if !until.is_empty() {
+        args.insert(UNTIL.into(), json!(until));
+        if !role.is_empty() {
+            args.insert(ROLE.into(), json!(role));
+        }
+    }
+    args
+}
+
 /// Width and height of a data URL's picture.
 pub fn url_size(url: &str) -> Result<(u32, u32), String> {
     picture_size(&kalino_base::frames::bytes_of(url))
@@ -1071,7 +1335,7 @@ pub fn named(step: Step, line: &str) -> Step {
     let label = if line.is_empty() {
         did
     } else if miscalled(line, Some(&step)) {
-        [did, line.to_string()].join(&lang::tr(", ", &[]))
+        lang::listed(&[did, line.to_string()])
     } else {
         line.to_string()
     };

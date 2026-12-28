@@ -1,0 +1,7 @@
+{
+ "kind": "signin",
+ "query": {
+  "code": "example",
+  "state": "s"
+ }
+}

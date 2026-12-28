@@ -1,0 +1,10 @@
+{
+ "download": {
+  "id": "asr",
+  "title": "Speech recognition",
+  "done": 1048576,
+  "total": 983564288,
+  "state": "failed",
+  "error": "huggingface.co and hf-mirror.com did not answer"
+ }
+}

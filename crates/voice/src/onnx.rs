@@ -53,10 +53,7 @@ fn kept() -> Kept {
     if let Some(p) = env::var_os("ORT_DYLIB_PATH").filter(|p| !p.is_empty()) {
         return Kept::Plain(PathBuf::from(p));
     }
-    // a Mac names the program as it was started, link and all; Windows' names need no resolving (and resolved, they
-    // take the \\?\ form)
-    let exe = env::current_exe().ok().map(|e| if cfg!(unix) { e.canonicalize().unwrap_or(e) } else { e });
-    let folder = exe.as_deref().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
+    let folder = install::program_folder();
     let tool = if cfg!(windows) { install::uv_tool() } else { None };
     let plain = install::find(&library_name(), &folder, tool.as_deref());
     if plain.is_file() {
@@ -91,10 +88,14 @@ fn summed(xz: &Path) -> Result<String, String> {
         .map(str::to_ascii_lowercase).ok_or_else(|| format!("{}: no SHA-256 in it", file.display()))
 }
 
+/// The folder in the cache the library is unpacked into, and ONNX Runtime's log in Kalino's folder.
+pub const UNPACKED: &str = "onnxruntime";
+pub const LOG: &str = "onnx.log";
+
 /// Where the library whose SHA-256 is `sha` goes in the cache `cache`: a folder of this version's (the release's,
 /// crate::VERSION) and of that SHA-256.
 pub fn unpacked_in(cache: &Path, sha: &str) -> PathBuf {
-    cache.join("onnxruntime").join(crate::VERSION).join(sha).join(library_name())
+    cache.join(UNPACKED).join(crate::VERSION).join(sha).join(library_name())
 }
 
 /// The packed library `xz` unpacked into the cache `cache` (unpacked_in), where a later start finds it, checked
@@ -112,7 +113,7 @@ pub fn unpack(xz: &Path, cache: &Path) -> Result<PathBuf, String> {
     let folder = lib.parent().unwrap_or(cache).to_path_buf();
     let unwritable = |e: io::Error| format!("ONNX Runtime cannot be unpacked into {} ({e}): kalino keeps it there from \
                                              its first start on. Let kalino write there, or name another folder in \
-                                             XDG_CACHE_HOME.", folder.display());
+                                             KALINO_HOME.", folder.display());
     fs::create_dir_all(&folder).map_err(unwritable)?;
     let mut data = Vec::new();
     fs::File::open(xz).and_then(|f| xz4rust::XzReader::new(f).read_to_end(&mut data))
@@ -258,7 +259,7 @@ fn first_that_opens<T>(path: &Path, from: usize, log: &Path,
 impl Net {
     pub fn open(path: &Path, threads: usize) -> Result<Net, String> {
         let env = environment()?;
-        let log = crate::models::data().join("onnx.log");
+        let log = kalino_wire::folder::kalino().join(LOG);
         let session = first_that_opens(path, FROM.load(Ordering::SeqCst), &log, &|level| {
             let session = || -> Result<Session, ort::Error> {
                 Session::builder(env)?
@@ -303,7 +304,3 @@ pub fn floats<'a>(out: &'a SessionOutputs<'_>, name: &str) -> Result<(Vec<usize>
     let (shape, data) = value.try_extract_tensor::<f32>().map_err(|e| e.to_string())?;
     Ok((shape.iter().map(|&d| d as usize).collect(), data))
 }
-
-#[cfg(test)]
-#[path = "../../../tests/rust/voice/onnx_levels.rs"]
-mod level_tests;

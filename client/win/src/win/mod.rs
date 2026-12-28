@@ -32,7 +32,7 @@ use windows::core::{w, HSTRING};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, SW_SHOWNORMAL};
 use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-use windows::Win32::System::Threading::{CreateMutexW, OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 
 pub struct WinDesktop {
@@ -41,21 +41,6 @@ pub struct WinDesktop {
     input: Arc<Input>,
     apps: apps::Apps,
     controls: Option<controls::Controls>,
-}
-
-/// Started by kalino start: gone with it, however it ends (the core names itself in KALINO_PARENT).
-pub fn follow_parent() {
-    let Some(pid) = std::env::var("KALINO_PARENT").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|&p| p > 0) else {
-        return;
-    };
-    let Ok(parent) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }) else {
-        std::process::exit(0); // gone already
-    };
-    let raw = parent.0 as isize;
-    std::thread::spawn(move || {
-        unsafe { WaitForSingleObject(windows::Win32::Foundation::HANDLE(raw as *mut _), INFINITE) };
-        std::process::exit(0);
-    });
 }
 
 /// Before anything else: positions and sizes in pixels, each screen at its own scale.
@@ -197,10 +182,6 @@ impl Desktop for WinDesktop {
             c.meet();
         }
         self.apps.focus()
-    }
-
-    fn elements(&self) -> Vec<Value> {
-        Vec::new()
     }
 
     fn screen(&self) -> (f64, f64, f64) {

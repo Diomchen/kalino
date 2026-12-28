@@ -1,16 +1,21 @@
 // kalino-agent: the Mac's hands and eyes for the Kalino core, a small HTTP server on the loopback address.
 //
 //     kalino-agent [--port 28765] [--token-file PATH | --token T | --no-token] [--fake] [--check]
-//                   [--draw-chat FILE] [--apps]
+//                   [--draw FILE] [--apps] [--app] [--place-app [--core PATH] [--into DIR]]
 //
 // --check prints which permissions are missing and exits (1 when any is). --apps prints the apps the agent names to
-// the recognizer (a JSON list, in the user's language) and exits. --draw-chat draws what the agent shows into PNGs
-// (the conversation panel with a made-up conversation into FILE, and beside it the menu's status card, the mark, the
-// menu bar and the overlay: Sample) and exits, to see how they look. --fake serves a stand-in desktop
+// the recognizer (a JSON list, in the user's language) and exits. --draw draws what the agent shows itself into PNGs
+// named after FILE (the menu's status card, the mark, the menu bar and the overlay: Sample) and exits, to see how they
+// look. --fake serves a stand-in desktop
 // (KalinoCore.FakeDesktop), the only one a Linux build has. The token guards the port: any program on the Mac could
 // otherwise move the mouse through it. Without --token, a token is read from the token file, made there (mode 600)
 // the first time. Started with KALINO_PARENT=<pid> in its environment (kalino start does), it ends when that
-// process does.
+// process does. As the app (--app, or opened as Kalino.app: App.wanted) it is the one the user opened: it takes a port
+// of its own, shows its window, and runs the core as its child (`kalino start --agent URL --agent-token-file FILE`,
+// App.core names which), starting it again when it ends and stopping it before the app quits. --place-app puts the
+// Kalino.app this program is the program of where Kalino.app lives on this Mac (or in DIR, a check), unchanged, to run
+// the core beside it (or PATH), says so, and exits (Placing: the installer runs it, and the agent itself at its start
+// in a terminal).
 import Foundation
 import KalinoCore
 #if os(macOS)
@@ -24,20 +29,25 @@ func fail(_ why: String) -> Never {
 
 var port: UInt16 = 28765                  // the core's AGENT_PORT (crates/base/src/places.rs)
 var token: String?
-var tokenFile = (ProcessInfo.processInfo.environment["XDG_CONFIG_HOME"].flatMap { $0.isEmpty ? nil : $0 }
-                 ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config").path)
-    + "/kalino/agent.token"                // where the core looks for it (agent_token in crates/base/src/places.rs)
+var tokenFile = Folder.kalino(home: FileManager.default.homeDirectoryForCurrentUser.path,
+                              environment: ProcessInfo.processInfo.environment)
+    .appendingPathComponent(Folder.token).path   // where the core looks for it (agent_token, crates/wire/src/folder.rs)
 var fake = false
 var check = false
-var drawChat: String?
+var drawing: String?
 var apps = false
 var shortcuts = false
+var portGiven = false
+var placeApp = false
+var placeCore: String?
+var placeInto: String?
 var args = CommandLine.arguments.dropFirst().makeIterator()
 while let a = args.next() {
     switch a {
     case "--port":
         guard let v = args.next(), let p = UInt16(v) else { fail("--port needs a number") }
         port = p
+        portGiven = true
     case "--token":
         guard let v = args.next(), !v.isEmpty else { fail("--token needs a value") }
         token = v
@@ -54,14 +64,27 @@ while let a = args.next() {
         shortcuts = true
     case "--apps":
         apps = true
-    case "--draw-chat":
-        guard let v = args.next() else { fail("--draw-chat needs a file") }
-        drawChat = v
+    case "--draw":
+        guard let v = args.next() else { fail("--draw needs a file") }
+        drawing = v
+    case "--app":                           // the app the user opened (App.wanted reads it)
+        break
+    case "--place-app":
+        placeApp = true
+    case "--core":
+        guard let v = args.next(), !v.isEmpty else { fail("--core needs a path") }
+        placeCore = v
+    case "--into":
+        guard let v = args.next(), !v.isEmpty else { fail("--into needs a folder") }
+        placeInto = v
     case "-h", "--help":
         print("kalino-agent [--port 28765] [--token-file PATH | --token T | --no-token] [--fake] [--check] "
-              + "[--draw-chat FILE] [--apps]")
+              + "[--draw FILE] [--apps] [--app] [--place-app [--core PATH] [--into DIR]]")
         exit(0)
     default:
+        if a.hasPrefix("-psn_") {           // the process serial number an older Finder gives an app it opens
+            continue
+        }
         fail("unknown argument \(a)")
     }
 }
@@ -91,6 +114,21 @@ func readOrMakeToken(_ path: String) -> String {
 if check {
     exit(Permissions.report() ? 0 : 1)
 }
+if placeApp {
+    let program = Bundle.main.executablePath ?? CommandLine.arguments[0]
+    let install = App.bundle(of: program)?.deletingLastPathComponent() ?? URL(fileURLWithPath: program)
+        .deletingLastPathComponent()
+    do {
+        let line = try Placing.place(agent: program, core: placeCore ?? install.appendingPathComponent("kalino").path,
+                                     into: placeInto.map { URL(fileURLWithPath: $0) }, register: placeInto == nil)
+        if let line {
+            print(line)
+        }
+        exit(0)
+    } catch {
+        fail("Kalino.app was not put in place: \(error)")
+    }
+}
 if shortcuts {
     let told = (try? JSONSerialization.data(withJSONObject: MacDesktop.shortcutsTold())) ?? Data("[]".utf8)
     print(String(decoding: told, as: UTF8.self))
@@ -101,24 +139,33 @@ if apps {
     print(String(decoding: names, as: UTF8.self))
     exit(0)
 }
-if let drawChat {
+if let drawing {
     do {
-        try Sample.draw(to: drawChat)
+        try Sample.draw(to: drawing)
         exit(0)
     } catch {
         fail("cannot draw the pictures: \(error)")
     }
 }
 #else
-if check || drawChat != nil || apps {
-    fail("--check, --draw-chat and --apps are for a Mac")
+if check || drawing != nil || apps || placeApp {
+    fail("--check, --draw, --apps and --place-app are for a Mac")
 }
 if !fake {
     fail("this build has no Mac desktop: run it with --fake")
 }
 #endif
 
-let secret = token ?? readOrMakeToken(tokenFile)
+#if os(macOS)
+let asApp = !fake && App.wanted(arguments: CommandLine.arguments, environment: ProcessInfo.processInfo.environment,
+                                bundled: Bundle.main.bundleURL.pathExtension == "app")
+#else
+let asApp = false
+#endif
+if asApp && !portGiven {
+    port = 0                                // a port of its own, which the core is told
+}
+let secret = asApp ? readOrMakeToken(tokenFile) : token ?? readOrMakeToken(tokenFile)   // the core reads the file
 let desktop: Desktop
 #if os(macOS)
 desktop = fake ? FakeDesktop() as Desktop : MacDesktop()
@@ -127,8 +174,10 @@ desktop = FakeDesktop()
 #endif
 let agent = Agent(desktop: desktop)
 let server = HTTPServer(port: port, token: secret, handler: agent.handle)
+var listening: UInt16 = 0
 do {
     let got = try server.listen()
+    listening = got
     print("kalino-agent \(Agent.version) on 127.0.0.1:\(got)\(fake ? " (fake desktop)" : "")"
           + (secret.isEmpty ? ", no token" : token == nil ? ", token in \(tokenFile)" : ""))
     fflush(stdout)
@@ -149,7 +198,9 @@ let parentWatch: DispatchSourceProcess? = ProcessInfo.processInfo.environment["K
         return source
     }
 if let mac = desktop as? MacDesktop {
-    mac.run(agent: agent, server: server)    // AppKit's loop on the main thread: overlay, Esc, the user's hand
+    let start = asApp ? App.Start(url: "http://127.0.0.1:\(listening)", tokenFile: tokenFile,
+                                  environment: ProcessInfo.processInfo.environment) : nil
+    mac.run(agent: agent, server: server, app: start)   // AppKit's loop on the main thread: overlay, Esc, the hand
 }
 #endif
 server.serveForever()

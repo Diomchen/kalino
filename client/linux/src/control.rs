@@ -7,7 +7,7 @@ use kalino_agent_core::{
 };
 use std::{
     sync::{
-        atomic::{AtomicU64, AtomicU8, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst},
         Arc, Mutex,
     },
     time::Duration,
@@ -37,7 +37,9 @@ pub struct Control {
     pub generation: AtomicU64,
     pub observed: AtomicU64,
     escape: u8,
-    pub panel_key: AtomicU8,
+    window: AtomicU32,       // the agent's own window as the screen has it (its frame), while it shows
+    over: AtomicBool,        // the user's pointer is over it
+    pid: u32,                // the atom a window's process is told by (_NET_WM_PID)
 }
 
 impl Control {
@@ -75,6 +77,7 @@ impl Control {
             .position(|row| row[0] == xkeysym::key::Escape)
             .ok_or_else(|| err("no Escape key"))? as u8
             + lo;
+        let pid = x.intern_atom(false, b"_NET_WM_PID").map_err(err)?.reply().map_err(err)?.atom;
         Ok(Arc::new(Self {
             x,
             root,
@@ -83,7 +86,9 @@ impl Control {
             generation: AtomicU64::new(0),
             observed: AtomicU64::new(0),
             escape,
-            panel_key: AtomicU8::new(0),
+            window: AtomicU32::new(x11rb::NONE),
+            over: AtomicBool::new(false),
+            pid,
         }))
     }
     pub fn check(&self) -> Result<(), Error> {
@@ -95,9 +100,6 @@ impl Control {
     pub fn send(&self, kind: u8, key: u8, x: i16, y: i16) -> Result<(), Error> {
         let mut s = self.state.lock().unwrap();
         self.check()?;
-        if kind == KEY_PRESS_EVENT && key != 0 && key == self.panel_key.load(SeqCst) {
-            return unable("key reserved for the Kalino panel");
-        }
         let request = self
             .x
             .xtest_fake_input(kind, key, 0, self.root, x, y, 0)
@@ -142,9 +144,35 @@ impl Control {
             control.action.lock().unwrap().give_back(&control.x, KEPT);
         });
     }
-    // Select crossings on the raw input connection before the popup is mapped. The server orders them
-    // with button presses and respects both the rounded edges and the temporary click-through shape.
-    pub fn watch_panel(&self, id: Window) -> Result<(), x11rb::errors::ReplyError> {
+    /// Whether the keyboard is the agent's own window's: the window with the input focus, or one it is in, is this
+    /// process's (its _NET_WM_PID). A focus that follows the pointer (PointerRoot) is no window's.
+    fn typed_in(&self) -> bool {
+        let Some(focus) = self.x.get_input_focus().ok().and_then(|c| c.reply().ok()) else { return false };
+        let (me, pointer_root) = (std::process::id(), 1);
+        let mut w = focus.focus;
+        for _ in 0..8 {
+            if w == x11rb::NONE || w == pointer_root || w == self.root {
+                return false;
+            }
+            let pid = self.x.get_property(false, w, self.pid, AtomEnum::CARDINAL, 0, 1).ok()
+                .and_then(|c| c.reply().ok()).and_then(|p| p.value32()?.next());
+            if pid == Some(me) {
+                return true;
+            }
+            match self.x.query_tree(w).ok().and_then(|c| c.reply().ok()) {
+                Some(tree) => w = tree.parent,
+                None => return false,
+            }
+        }
+        false
+    }
+    // Select crossings of the agent's own window (its frame, Screen::own) on the raw input connection: the user's
+    // pointer there takes nothing over. The server orders them with button presses and respects the temporary
+    // click-through shape.
+    pub fn watch_window(&self, id: Window) -> Result<(), x11rb::errors::ReplyError> {
+        if self.window.swap(id, SeqCst) == id {
+            return Ok(());
+        }
         self.x
             .change_window_attributes(
                 id,
@@ -152,7 +180,11 @@ impl Control {
                     EventMask::ENTER_WINDOW | EventMask::LEAVE_WINDOW | EventMask::STRUCTURE_NOTIFY,
                 ),
             )?
-            .check()
+            .check()?;
+        // a window that came up under the pointer: no crossing tells of it
+        let under = self.x.query_pointer(self.root)?.reply()?;
+        self.over.store(under.child == id, SeqCst);
+        Ok(())
     }
     pub fn watch(self: Arc<Self>, agent: Arc<Agent>) {
         use signal_hook::{
@@ -173,27 +205,26 @@ impl Control {
         });
         agent.hand.hearing();
         std::thread::spawn(move || {
-            let mut panel = x11rb::NONE;
-            let mut over_panel = false;
             while let Ok(event) = self.x.wait_for_event() {
+                let window = self.window.load(SeqCst);
                 let (serial, kind, key) = match event {
                     Event::MapNotify(e) if e.response_type == MAP_NOTIFY_EVENT => {
-                        panel = e.window;
+                        self.window.store(e.window, SeqCst);
                         continue;
                     }
                     Event::EnterNotify(e)
-                        if e.response_type == ENTER_NOTIFY_EVENT && e.event == panel =>
+                        if e.response_type == ENTER_NOTIFY_EVENT && e.event == window =>
                     {
-                        over_panel = true;
+                        self.over.store(true, SeqCst);
                         continue;
                     }
                     Event::UnmapNotify(_) | Event::DestroyNotify(_) => {
-                        panel = x11rb::NONE;
-                        over_panel = false;
+                        self.window.store(x11rb::NONE, SeqCst);
+                        self.over.store(false, SeqCst);
                         continue;
                     }
                     Event::LeaveNotify(_) => {
-                        over_panel = false;
+                        self.over.store(false, SeqCst);
                         continue;
                     }
                     Event::XinputRawKeyPress(e) => (e.sequence, KEY_PRESS_EVENT, e.detail as u8),
@@ -208,30 +239,26 @@ impl Control {
                     s.expected.remove(i);
                     continue;
                 }
-                // The panel's explicitly reserved function key can toggle it without stopping work.
-                // Always release a held button or modifier on human input, even from this key.
-                if kind == KEY_PRESS_EVENT
-                    && key != 0
-                    && key == self.panel_key.load(SeqCst)
-                    && s.held.is_empty()
-                {
+                // Words typed into the agent's own window are the user talking to Kalino, not their hand on its
+                // work; Esc there stops it all the same, as anywhere
+                if kind == KEY_PRESS_EVENT && key != self.escape && s.held.is_empty() && self.typed_in() {
                     continue;
                 }
-                if panel != x11rb::NONE && s.held.is_empty() {
+                if window != x11rb::NONE && s.held.is_empty() {
                     // Raw motion precedes Enter/Leave. Check its destination, so the first move into the
-                    // panel does not void an observation and the first move out still counts. For presses
+                    // agent's window does not void an observation and the first move out still counts. For presses
                     // use the ordered crossings: the pointer may have moved again since the click.
-                    let on_panel = match kind {
+                    let on_window = match kind {
                         MOTION_NOTIFY_EVENT => self
                             .x
                             .query_pointer(self.root)
                             .ok()
                             .and_then(|cookie| cookie.reply().ok())
-                            .is_some_and(|p| p.child == panel),
-                        BUTTON_PRESS_EVENT => over_panel,
+                            .is_some_and(|p| p.child == window),
+                        BUTTON_PRESS_EVENT => self.over.load(SeqCst),
                         _ => false,
                     };
-                    if on_panel {
+                    if on_window {
                         continue;
                     }
                 }

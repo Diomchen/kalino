@@ -4,7 +4,7 @@
 //! each chunk written as it comes. A connection that sends or takes nothing for IDLE is closed, and past MOST open
 //! at once a new one is closed as it comes.
 
-use crate::wire::encode;
+use crate::wire::{encode, HEAD_MOST};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -225,7 +225,7 @@ impl Connection {
             if let Some(e) = self.buffer.windows(4).position(|w| w == b"\r\n\r\n") {
                 break e;
             }
-            if self.buffer.len() > 65536 || !self.fill(s) {
+            if self.buffer.len() > HEAD_MOST || !self.fill(s) {
                 return None;
             }
         };

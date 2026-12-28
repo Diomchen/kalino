@@ -2,18 +2,20 @@
 //! next: where the agent is, what it needs first, how it is started, where its menu is and what the user is told on
 //! the way. Nothing else asks which system this is; the rest takes this system's row (here()).
 //!
-//! The agent comes with the install: kalino-agent, built from client/mac/ on a Mac, client/win/ on Windows and
-//! client/linux/ on Linux (X11). It runs as a process of its own and listens on 127.0.0.1 only; every request carries
+//! The agent comes with the install: kalino-agent, built from client/mac/ on a Mac (inside Kalino.app there, the one
+//! copy: MAC_AGENT), client/win/ on Windows and client/linux/ on Linux (X11). It runs as a process of its own and listens on 127.0.0.1 only; every request carries
 //! the token in places::agent_token(), made once and readable by the user alone. On a Mac it works under the
 //! permissions the user grants the terminal (its /health names the missing ones). Processes started here live as long
 //! as this one: they stop when their Agent is stopped or dropped, or when this process dies (on Linux the kernel tells
 //! them, PR_SET_PDEATHSIG; elsewhere each watches for it, told which process by PARENT in its environment).
 
 use crate::link::{Fault, Link};
-use kalino_agent_core::wire::{base64, Json};
 use kalino_base::lexicon::FOLDERS;
 use kalino_base::{lang, places};
 use kalino_voice::install;
+use kalino_wire::parent::{self, PARENT};
+use kalino_wire::route;
+use kalino_wire::wire::{base64, Json};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -27,8 +29,6 @@ use std::time::{Duration, Instant};
 
 /// The oldest macOS the Mac agent runs on (client/mac/Package.swift).
 pub const MAC_SINCE: u32 = 15;
-/// In a child's environment: the process it lives as long as.
-pub const PARENT: &str = "KALINO_PARENT";
 /// What the agent is started with in a typed session (kalino --no-mic): it asks the user for no microphone then, where
 /// it asks for the permissions it lacks as it starts (a Mac's: its Needed).
 pub const TYPED_ONLY: (&str, &str) = ("KALINO_NO_MIC", "1");
@@ -49,6 +49,8 @@ pub const NO_DISPLAY: &str = "No graphical desktop (no DISPLAY): run this in a t
 pub const NOT_DRIVEN: &str = "Kalino drives a Mac, Windows or a Linux (X11) desktop; this is {platform}";
 pub const NO_AGENT: &str = "This install has no {program}: install kalino again, or build it from {source} (its \
                             README.md says how)";
+/// The places it was looked for in, each on a line of its own after this one.
+pub const LOOKED_IN: &str = "Looked for it in:";
 pub const DID_NOT_START: &str = "Kalino's agent did not start:";
 
 // ---------------------------------------------------------------------------------------------- the systems
@@ -123,15 +125,15 @@ pub enum Apart {
 
 /// Where an agent may be: relative to the folder of this program, or to share/kalino beside that folder (where kalino's
 /// wheel puts what goes with the program), or to the checkout it was built in, or to the share/kalino
-/// of the environment uv keeps kalino in (on Windows uv copies the program out of it), or to the user's own programs on
-/// Windows.
+/// of the environment uv keeps kalino in (on Windows uv copies the program out of it), or to Kalino's folder (one built
+/// by hand put there).
 #[derive(Clone, Copy, Debug)]
 enum Spot {
     Beside(&'static str),
     Shared(&'static str),
     Checkout(&'static str),
     UvTool(&'static str),
-    LocalApps(&'static str),
+    Folder(&'static str),
 }
 
 /// One system Kalino runs on: all that differs from the others. Its lines are English, put into the user's language
@@ -144,7 +146,7 @@ pub struct System {
     pub program: &'static str,
     /// A shared library's.
     pub library: &'static str,
-    /// Where the agent may be: the one the install carries, then one built here.
+    /// Where the agent may be, each place once: the one the install carries, then one built here.
     pub agents: Vec<PathBuf>,
     /// Where in the sources it is built from.
     pub source: &'static str,
@@ -165,9 +167,16 @@ pub struct System {
     pub allow: &'static str,
     /// What the user is told when nothing records the microphone; the start goes on typed, as with kalino --no-mic.
     pub recorder: &'static str,
+    /// What the user is told where the folder an install keeps its agent in is there without the agent: what may
+    /// have taken it out, and where to see; nothing where none is told.
+    pub quarantine: &'static str,
     /// How a page is opened in the user's browser: the program and its words before the page's address; none where
     /// there is no way.
     pub browser: &'static [&'static str],
+    /// The key the user taps to be heard until they choose another (the setting listen_key), as its agent reads keys;
+    /// none where its agent watches no key (Linux's: the window's microphone and the tray do it), and the setting is
+    /// none of this system's then.
+    pub listen_key: Option<u16>,
 }
 
 impl System {
@@ -186,12 +195,21 @@ impl System {
         self.library.replace("{}", name)
     }
 
-    /// Why the agent cannot run on this desktop, in words for the user; empty when it can.
+    /// Why the agent cannot run on this desktop, in words for the user; empty when it can. Where this install has no
+    /// agent: where it was looked for, and, where a folder an install lays out is there without it, what may have
+    /// taken it out (quarantine).
     pub fn problems(&self, env: &Env) -> Vec<String> {
         let mut out = (self.needs)(env);
         if let (Some(first), None) = (self.agents.first(), self.agent()) {
             let program = first.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             out.push(lang::tr(NO_AGENT, &[("program", &program), ("source", self.source)]));
+            let places: Vec<String> = self.agents.iter().map(|p| format!("  {}", p.display())).collect();
+            out.push(format!("{}\n{}", lang::tr(LOOKED_IN, &[]), places.join("\n")));
+            let kept = install::shared(Path::new(""));          // what an install laid out, the agent gone from it
+            let emptied = self.agents.iter().filter_map(|p| p.parent()).any(|f| f.ends_with(&kept) && f.is_dir());
+            if emptied && !self.quarantine.is_empty() {
+                out.push(lang::tr(self.quarantine, &[]));
+            }
         }
         out
     }
@@ -210,30 +228,49 @@ fn runnable(_: &Path) -> bool {
     false
 }
 
-/// The folder of this program, and the checkout above it when it was built in one.
+/// The folder of this program (install::program_folder), and the checkout above it when it was built in one.
 fn spots() -> (PathBuf, Option<PathBuf>) {
-    let exe = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok()).unwrap_or_default();
-    let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+    let folder = install::program_folder();
     let checkout = folder.ancestors().find(|a| a.join("client").is_dir() && a.join("crates").is_dir()).map(Path::to_path_buf);
     (folder, checkout)
+}
+
+/// Where `spots_` are, by this program's `folder`, the `checkout` it was built in, the environment uv keeps kalino in
+/// as a tool and Kalino's folder (`kalino`): each place once, in order. Two spots are one place where kalino
+/// was started from inside uv's tool environment: its share/kalino is then both the program's own and the tool's.
+fn agent_paths(spots_: &[Spot], folder: &Path, checkout: Option<&Path>, tool: Option<&Path>,
+               kalino: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for path in spots_.iter().filter_map(|s| match *s {
+        Spot::Beside(name) => Some(folder.join(name)),
+        Spot::Shared(name) => folder.parent().map(|up| install::shared(up).join(name)),
+        Spot::Checkout(path) => checkout.map(|c| c.join(path)),
+        Spot::UvTool(name) => tool.map(|t| install::shared(t).join(name)),
+        Spot::Folder(path) => Some(kalino.join(path)),
+    }) {
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
 }
 
 fn row(platform: &'static str, program: &'static str, library: &'static str, spots_: &[Spot], source: &'static str,
        needs: fn(&Env) -> Vec<String>) -> System {
     let (folder, checkout) = spots();
-    let apps = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
-        .unwrap_or_else(|| places::home().join("AppData").join("Local"));
-    let agents = spots_.iter().filter_map(|s| match *s {
-        Spot::Beside(name) => Some(folder.join(name)),
-        Spot::Shared(name) => folder.parent().map(|up| install::shared(up).join(name)),
-        Spot::Checkout(path) => checkout.as_ref().map(|c| c.join(path)),
-        Spot::UvTool(name) => install::uv_tool().map(|tool| install::shared(&tool).join(name)),
-        Spot::LocalApps(path) => Some(apps.join(path)),
-    }).collect();
+    let agents = agent_paths(spots_, &folder, checkout.as_deref(), install::uv_tool().as_deref(), &places::kalino());
     System { platform, program, library, agents, source, needs, apart: Apart::Session, ends_children: false, menu: "",
              pick: "", hush: "", wake: "", allow: "", recorder: "No microphone found: type what to do for now.",
-             browser: &[] }
+             quarantine: "", browser: &[], listen_key: Some(kalino_wire::wire::RIGHT_CTRL) }
 }
+
+/// Where a Mac's agent is in an install, beside the core or in its share/kalino: inside Kalino.app, the app it is the
+/// program of (the Mac's packaging builds it so; kalino-agent --place-app puts it in Applications).
+pub const MAC_AGENT: &str = "Kalino.app/Contents/MacOS/kalino-agent";
+
+/// The Mac app's identifier with the system (client/mac's AppBundle.identifier), which plain kalino opens it by once
+/// it is in place (registered there).
+pub const MAC_APP: &str = "com.anycua.kalino";
 
 /// Every system, by the name Rust gives it (std::env::consts::OS).
 pub fn systems() -> &'static [(&'static str, System)] {
@@ -245,8 +282,9 @@ pub fn systems() -> &'static [(&'static str, System)] {
             wake: "Tap right Command, then speak; tap it again to stop listening.",
             allow: "System Settings > Privacy & Security",
             browser: &["open"],
+            listen_key: Some(kalino_wire::wire::RIGHT_COMMAND),
             ..row("macOS", "{}", "lib{}.dylib",
-                  &[Spot::Beside("kalino-agent"), Spot::Shared("kalino-agent"),
+                  &[Spot::Beside(MAC_AGENT), Spot::Shared(MAC_AGENT),
                     Spot::Checkout("client/mac/.build/release/kalino-agent")],
                   "client/mac/", a_mac_new_enough)
         }),
@@ -264,11 +302,13 @@ pub fn systems() -> &'static [(&'static str, System)] {
                    speak; click it again to stop listening.",
             // without a shell between, which would take the & of a page's address for its own
             browser: &["rundll32", "url.dll,FileProtocolHandler"],
+            quarantine: "An antivirus may have taken it out (quarantined it): Windows Security shows it under Protection \
+                         history, where it can be allowed",
             ..row("Windows", "{}.exe", "{}.dll",
                   &[Spot::Beside("kalino-agent.exe"), Spot::Shared("kalino-agent.exe"),
-                    Spot::Checkout("client/win/target/x86_64-pc-windows-gnu/release/kalino-agent.exe"),
+                    Spot::Checkout("crates/target/x86_64-pc-windows-gnu/agent/kalino-agent.exe"),
                     Spot::UvTool("kalino-agent.exe"),
-                    Spot::LocalApps("Kalino/kalino-agent.exe")],         // where client/win/README.md has one built put
+                    Spot::Folder("kalino-agent.exe")],                  // one built by hand, put in Kalino's folder
                   "client/win/", nothing_needed)
         }),
         ("linux", System {
@@ -277,9 +317,10 @@ pub fn systems() -> &'static [(&'static str, System)] {
             recorder: "Nothing here can record the microphone: install pulseaudio-utils (it has parec), then run \
                        kalino again.",
             browser: &["xdg-open"],
+            listen_key: None,
             ..row("Linux", "{}", "lib{}.so",
                   &[Spot::Beside("kalino-agent"), Spot::Shared("kalino-agent"),
-                    Spot::Checkout("client/linux/target/release/kalino-agent")],
+                    Spot::Checkout("crates/target/agent/kalino-agent")],
                   "client/linux/", an_x11_session)
         }),
     ]);
@@ -456,52 +497,20 @@ fn apart(c: &mut Command, how: Apart, _ends: bool) {
     }
 }
 
-/// The process a child beside started is to live as long as, by PARENT in its environment: none unless it names one
-/// (pid 1 is no parent to wait for).
-pub fn parent_named(vars: &HashMap<String, String>) -> Option<u32> {
-    let given = vars.get(PARENT).map_or("", |v| v.trim());
-    if given.is_empty() || !given.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    given.parse::<u32>().ok().filter(|&p| p > 1)
-}
-
 /// In a child beside started, where the kernel does not end it with its parent: a thread that ends this process once
-/// that parent is gone, looking every `every`. None where there is nothing to watch.
+/// that parent is gone (follow). None where there is nothing to watch.
 pub fn follow_parent(system: &System, vars: &HashMap<String, String>, every: Duration) -> Option<JoinHandle<()>> {
-    let parent = parent_named(vars)?;
     if system.ends_children {
         return None;
     }
-    std::thread::Builder::new().name("follow-parent".into()).spawn(move || {
-        outlive(parent, every);
-        std::process::exit(0);
-    }).ok()
+    follow(vars, every)
 }
 
-/// Until process `pid`, the parent, is gone.
-#[cfg(unix)]
-fn outlive(pid: u32, every: Duration) {
-    while std::os::unix::process::parent_id() == pid {
-        std::thread::sleep(every);
-    }
-}
-
-#[cfg(windows)]
-fn outlive(pid: u32, _every: Duration) {
-    use std::ffi::c_void;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
-        fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
-    }
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    unsafe {
-        let parent = OpenProcess(SYNCHRONIZE, 0, pid);
-        if !parent.is_null() {               // null: gone already
-            WaitForSingleObject(parent, u32::MAX);
-        }
-    }
+/// A thread that ends this process once the process PARENT names in `vars` is gone, looking every `every`, whoever
+/// started this one and named itself there: kalino the children it starts beside it, an app the kalino it starts
+/// (kalino start --agent), which no kernel ends with it (parent::follow, the one rule). None where PARENT names none.
+pub fn follow(vars: &HashMap<String, String>, every: Duration) -> Option<JoinHandle<()>> {
+    parent::follow(vars.get(PARENT).map(String::as_str), every)
 }
 
 /// A child asked to end (SIGTERM; on Windows, ended), and ended outright when it has not within 5 s.
@@ -544,7 +553,8 @@ struct Up {
 }
 
 /// The agent on this desktop for as long as it is up: started with start(), stopped with stop() or when dropped.
-/// stop() may come from another thread while start() waits for the agent to answer.
+/// stop() may come from another thread while start() waits for the agent to answer. Or one that was running already
+/// (at()): an app's, which started this process; start() waits for it to answer, and nothing starts or stops it here.
 pub struct Agent {
     pub log: PathBuf,
     pub token_file: PathBuf,
@@ -553,6 +563,7 @@ pub struct Agent {
     up: Mutex<Up>,
     stopped: AtomicBool,
     extra: Vec<(String, String)>,    // variables it is started with besides this process's and the language's
+    given: Option<String>,           // the address of one running already (at)
 }
 
 impl Agent {
@@ -570,7 +581,23 @@ impl Agent {
     fn with(system: System, log: &Path, port: u16, asked: bool, token_file: &Path) -> Agent {
         Agent { log: log.into(), token_file: token_file.into(), system, asked,
                 up: Mutex::new(Up { port, starts: 0, proc: None, health: Json::new() }), stopped: AtomicBool::new(false),
-                extra: Vec::new() }
+                extra: Vec::new(), given: None }
+    }
+
+    /// The agent running already at `url` (http://host:port, or host:port; its port AGENT_PORT when it names none),
+    /// reached with the token in `token_file` as it is there (its app made it): an app's, which started this process
+    /// and keeps the agent running. Nothing is started for it, nor started again; `log` is kept for none.
+    pub fn at(url: &str, token_file: &Path, log: &Path) -> Agent {
+        let link = Link::new(url, places::AGENT_PORT, "", ASK_WITHIN);    // the address made whole
+        let mut agent = Agent::with(here().clone(), log, link.port, true, token_file);
+        agent.given = Some(link.url());
+        agent
+    }
+
+    /// Whether it is an app's, running already (at): the app holds the window the user types to Kalino in and picks
+    /// the model in, and outlives this process.
+    pub fn app(&self) -> bool {
+        self.given.is_some()
     }
 
     /// The same agent, started with these variables besides this process's environment (a display of its own).
@@ -584,7 +611,10 @@ impl Agent {
     }
 
     pub fn url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port())
+        match &self.given {
+            Some(url) => url.clone(),
+            None => format!("http://127.0.0.1:{}", self.port()),
+        }
     }
 
     /// What /health said last.
@@ -637,16 +667,38 @@ impl Agent {
         Ok(())
     }
 
-    /// What the agent answers to a GET.
-    pub fn ask(&self, path: &str) -> Result<Json, Fault> {
-        let link = Link::new(&self.url(), self.port(), &token(&self.token_file)?, ASK_WITHIN);
-        link.once("GET", path, None, ASK_WITHIN)?.json()
+    /// The token every request carries: made the first time for an agent this process starts (token), and as it is in
+    /// its file for one running already, whose app made it (none when there is no file).
+    pub fn key(&self) -> io::Result<String> {
+        if self.app() { kept_token(&self.token_file) } else { token(&self.token_file) }
+    }
+
+    /// The link a question to the agent goes by.
+    fn link(&self) -> Result<Link, Fault> {
+        Ok(Link::new(&self.url(), self.port(), &self.key()?, ASK_WITHIN))
+    }
+
+    /// What the agent answers on one of its routes that take no body (the agents' route).
+    pub fn ask(&self, on: &'static str) -> Result<Json, Fault> {
+        let (method, path) = route::parts(on);
+        self.link()?.once(method, path, None, ASK_WITHIN)?.json()
+    }
+
+    /// A message for what the agent shows (POST /show, one a call: the core's messages to its window, as
+    /// protocol/schema.json defines them).
+    pub fn show(&self, what: &serde_json::Value) -> Result<(), Fault> {
+        let (method, path) = route::parts(route::SHOW);
+        self.link()?.once(method, path, Some(what), ASK_WITHIN).map(|_| ())
     }
 
     /// Starts the agent and waits until it answers /health, at most UP_WITHIN: when it ends before it answers, it is
     /// started again on another free port (another process may have taken the one picked before the agent listened on
-    /// it), unless its port was asked for, or it was stopped meanwhile. The error says why, in the user's words.
+    /// it), unless its port was asked for, or it was stopped meanwhile. The error says why, in the user's words. One
+    /// running already is waited for alone (reached), and why it did not answer is said as the link says it.
     pub fn start(&self) -> Result<(), String> {
+        if self.app() {
+            return self.reached();
+        }
         token(&self.token_file).map_err(|e| format!("{}\n{e}", lang::tr(DID_NOT_START, &[])))?;
         {
             let mut up = self.up.lock().unwrap();
@@ -655,7 +707,7 @@ impl Agent {
         }
         let deadline = Instant::now() + UP_WITHIN;
         loop {
-            match self.ask("/health") {
+            match self.ask(route::HEALTH) {
                 Ok(health) => {
                     self.up.lock().unwrap().health = health;
                     return Ok(());
@@ -678,6 +730,24 @@ impl Agent {
         }
     }
 
+    /// One running already (at), until it answers /health, at most UP_WITHIN, or it is stopped meanwhile: its health
+    /// kept. One that does not take its token says so at once, the token's file named (asking it again changes
+    /// nothing).
+    fn reached(&self) -> Result<(), String> {
+        let deadline = Instant::now() + UP_WITHIN;
+        loop {
+            match self.ask(route::HEALTH) {
+                Ok(health) => {
+                    self.up.lock().unwrap().health = health;
+                    return Ok(());
+                }
+                Err(e @ (Fault::Token | Fault::Refused)) => return Err(format!("{e}: {}", self.token_file.display())),
+                Err(e) if Instant::now() > deadline || self.stopped.load(Ordering::SeqCst) => return Err(e.to_string()),
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    }
+
     /// The end of the agent's log, as much as is said when it did not start.
     pub fn log_tail(&self) -> String {
         let text = fs::read(&self.log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
@@ -685,7 +755,8 @@ impl Agent {
         text.chars().skip(n.saturating_sub(LOG_TAIL)).collect()
     }
 
-    /// The agent stopped and started anew: one that came up without a permission stays without it.
+    /// The agent stopped and started anew: one that came up without a permission stays without it. One running
+    /// already is asked again how it is (its app starts it anew when it has to).
     pub fn again(&self) -> Result<(), String> {
         if let Some(p) = self.up.lock().unwrap().proc.as_mut() {
             stop(p);
@@ -694,8 +765,15 @@ impl Agent {
     }
 
     /// Those of these permissions (key, the name /health gives it) that a new process of the agent finds granted (its
-    /// --check prints a line for each): one already running keeps the answer it got at first for some.
+    /// --check prints a line for each): one already running keeps the answer it got at first for some. Of one running
+    /// already (at), those its /health no longer names missing: there is no process of it to start here.
     pub fn granted(&self, names: &[(&str, &str)]) -> HashSet<String> {
+        if self.app() {
+            let Ok(health) = self.ask(route::HEALTH) else { return HashSet::new() };
+            let missing = health.get("missing").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+            return names.iter().map(|(key, _)| key.to_string())
+                .filter(|key| !missing.iter().any(|m| m.as_str() == Some(key.as_str()))).collect();
+        }
         let Some(program) = self.system.agent() else {
             return HashSet::new();
         };
@@ -705,7 +783,7 @@ impl Agent {
 
     /// Whether the user is heard as it stands (/listen): some agents wait to be told.
     pub fn hears(&self) -> bool {
-        self.ask("/listen").map_or(true, |d| d.get("hears") != Some(&serde_json::Value::Bool(false)))
+        self.ask(route::HEARS).map_or(true, |d| d.get("hears") != Some(&serde_json::Value::Bool(false)))
     }
 
     /// How a session reaches this agent.

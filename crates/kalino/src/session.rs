@@ -3,13 +3,16 @@
 //! fills one from its command line, and kalino start (start) makes one. The session itself is the engine's: it is
 //! handed an Options here (Engine), and runs it.
 
+use crate::menu::Providers;
+use kalino_planner::brief::Planner;
 use kalino_planner::compact::MAX_STEPS;
 use kalino_models::chatgpt;
 use kalino_base::places;
+use std::sync::{Arc, Mutex};
 
 /// All that a session can be told, and what it is when it is not: the one place these values are, as Python's
 /// session.Options. What each does is told in kalino live --help (cli), which has a switch for all but `here`,
-/// `follow` and `conversation`.
+/// `follow`, `conversation` and `window`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
     // what is asked
@@ -44,6 +47,10 @@ pub struct Options {
     pub computer: String,
     pub computer_token_file: String,
     pub here: bool,                      // that one is on this computer, at no tunnel's other end
+    // the list of the front window's controls beside each picture where the agent reads it ("on", the default), or
+    // none ("off": the agent taken for one that does not, kalino live's alone, for the bench's arm without it). Not one
+    // of Python's.
+    pub controls: String,
     pub after: f64,
     pub settle: bool,
     pub look: bool,
@@ -65,6 +72,7 @@ pub struct Options {
     pub no_thinking: bool,
     pub think: String,
     pub effort: String,
+    pub fast: bool,                      // a ChatGPT plan's fast mode (kalino start --fast); not one of Python's
     pub think_switch: String,
     pub think_cap: i64,
     // the thinking cap of an API that switches thinking off (DeepSeek's): a reply whose thinking reaches this many
@@ -96,6 +104,9 @@ pub struct Options {
     pub check_done: i64,
     pub watch: String,
     pub conversation: bool,              // the terminal shows what the user needs, not every line of the trace
+    // the user types to Kalino and picks its model in the window of the app that started kalino (kalino start
+    // --agent), whose agent the session's is. Not one of Python's.
+    pub window: bool,
     pub timeout: f64,
     pub out: String,
 }
@@ -111,6 +122,7 @@ impl Default for Options {
             wait_final: false, early: "probe".into(), ahead: 0, hold: 0.5, hold_by_ear: true,
             desktop: "http://127.0.0.1:5000".into(), agent: String::new(), agent_token_file: String::new(),
             computer: String::new(), computer_token_file: places::agent_token().display().to_string(), here: false,
+            controls: "on".into(),
             after: 0.5, settle: false, look: false, jpeg: false, picture_width: 0,
             model: String::new(), model_url: "http://127.0.0.1:18038/v1".into(), key: String::new(),
             key_file: String::new(), api_key_file: String::new(), chatgpt_store: chatgpt::store().display().to_string(),
@@ -121,7 +133,7 @@ impl Default for Options {
             resend_images: false, keep_pictures: 20, fold: 10, delta: 0.0, delta_whole: 0, stream_acts: false,
             blind: false, act_most: kalino_planner::chatgpt::ACT_MOST as i64,
             dangerously_skip_approvals: Vec::new(), check_done: 0, watch: String::new(), conversation: false,
-            timeout: 600.0, out: String::new(),
+            window: false, timeout: 600.0, out: String::new(), fast: false,
         }
     }
 }
@@ -153,6 +165,7 @@ impl Options {
         m.insert("computer".into(), serde_json::json!(self.computer));
         m.insert("computer_token_file".into(), serde_json::json!(self.computer_token_file));
         m.insert("here".into(), serde_json::json!(self.here));
+        m.insert("controls".into(), serde_json::json!(self.controls));
         m.insert("after".into(), serde_json::json!(self.after));
         m.insert("settle".into(), serde_json::json!(self.settle));
         m.insert("look".into(), serde_json::json!(self.look));
@@ -199,17 +212,24 @@ impl Options {
     }
 }
 
+/// The menu of the window of the app that started kalino (kalino start --agent), read from the start of kalino: its
+/// session takes it over (Providers::attach).
+pub type Window = Arc<Mutex<Providers<Arc<dyn Planner>>>>;
+
 /// What kalino start has set up when the session can begin: the agent on this desktop, up (its address and token are
 /// in the session already), the model picked (kind "" when there is none yet: the agent's menu picks one meanwhile,
 /// the session's pick_model), whether the user is to be heard, and the session itself, its record's folder in `out`.
 pub struct Begun {
     pub session: Options,
-    pub agent: std::sync::Arc<kalino_desktop::own::Agent>,
+    pub agent: Arc<kalino_desktop::own::Agent>,
     pub kind: String,
     pub cfg: serde_json::Map<String, serde_json::Value>,
     pub voice: bool,
     /// What the user is heard with (crates/voice's ears, loaded): the agent's microphone goes to them, when `voice`.
-    pub ears: Option<std::sync::Arc<kalino_voice::gateway::Ears>>,
+    pub ears: Option<Arc<kalino_voice::gateway::Ears>>,
+    /// The app's window, read since the start, when an app started kalino; None in a terminal, where the session
+    /// makes its menu as it begins.
+    pub window: Option<Window>,
 }
 
 /// Where a session goes once kalino has it set up: the engine runs it, on the wall clock, until it is over, and says

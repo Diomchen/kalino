@@ -23,9 +23,10 @@ use kalino_voice::asr::{Qwen3Asr, Spoken, KEPT};
 use kalino_voice::hear;
 use kalino_voice::mel::SR;
 use kalino_voice::onnx;
+use kalino_wire::parent::{self, PARENT};
 use serde_json::{json, Value};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const CHUNK: f64 = 0.1;      // seconds a microphone buffer holds
 const USAGE: &str = "kalino-hear [--host 127.0.0.1] [--port 8895] [--threads 4] [--turns-only]
@@ -99,45 +100,10 @@ fn bench(file: &str, threads: usize, partials_too: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Wait until process `pid`, which started this one, has ended.
-#[cfg(unix)]
-fn outlive(pid: u32) {
-    while std::os::unix::process::parent_id() == pid {
-        std::thread::sleep(std::time::Duration::from_secs(1));
-    }
-}
-
-#[cfg(windows)]
-fn outlive(pid: u32) {
-    use std::ffi::c_void;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
-        fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
-    }
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    unsafe {
-        let parent = OpenProcess(SYNCHRONIZE, 0, pid);
-        if !parent.is_null() {               // null: gone already
-            WaitForSingleObject(parent, u32::MAX);
-        }
-    }
-}
-
-/// Started by the core (it names itself in KALINO_PARENT): gone with it, however it ends.
-fn follow_parent() {
-    let given = std::env::var("KALINO_PARENT").ok().and_then(|v| v.trim().parse::<u32>().ok());
-    if let Some(pid) = given.filter(|&p| p > 1) {
-        std::thread::spawn(move || {
-            outlive(pid);
-            std::process::exit(0);
-        });
-    }
-}
-
 fn main() {
     std::env::set_var(onnx::SILENT.0, onnx::SILENT.1);      // before any thread (onnx::SILENT)
-    follow_parent();
+    // started by the core (it names itself in PARENT): gone with it, however it ends
+    let _following = parent::follow(std::env::var(PARENT).ok().as_deref(), Duration::from_secs(1));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let given = |flag: &str| args.iter().any(|a| a == flag);
     let threads = arg(&args, "--threads").and_then(|t| t.parse().ok()).unwrap_or(4);

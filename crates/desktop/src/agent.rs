@@ -20,18 +20,19 @@
 //! Closed, it costs the agent nothing however the screen changes (a video, a blinking caret): the agent takes no
 //! picture; opened again, it starts from every square.
 
-use crate::drive::{done, failed, unbase64, Desktop, Notes, Outcome, Trouble};
+use crate::drive::{done, failed, unbase64, Controls, Desktop, Notes, Outcome, Trouble, STALE};
 use crate::link::{exactly, object, Ender, Fault, Link};
-use kalino_agent_core::action::{notches, SCROLLED};
-use kalino_agent_core::agent::SQUARES;
-use kalino_agent_core::frame::{rgb_sum, Frame};
-use kalino_agent_core::wire::{self, Json};
 use kalino_base::frames::{jpeg_bytes, png_bytes, Canvas};
 use kalino_base::lexicon::caption;
 use kalino_base::places::AGENT_PORT;
 use kalino_base::protocol::{element_path, esc_counts, hand_counts, scrolled, step_parts, Action, Element, Num,
-                            Observation, Overlay, Rect, Screen, Show, Window, NEAR_BUDGET, NEAR_PARTIAL, PRESSES};
+                            Observation, Overlay, Rect, Screen, Show, Window};
 use kalino_base::{lang, py};
+use kalino_wire::action::{notches, PRESSES, SCROLLED};
+use kalino_wire::controls::{secret, BUDGET, ELEMENTS_PARTIAL, PARTIAL};
+use kalino_wire::frame::{rgb_sum, Frame};
+use kalino_wire::route;
+use kalino_wire::wire::{self, Json, SQUARES};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -53,10 +54,10 @@ const STREAM_QUIET: Duration = Duration::from_secs(30);
 pub const SUBTITLE_CHARS: usize = 40;
 /// The route each method asks the agent on, for the methods not every agent serves (the Windows agent reads no
 /// controls): one the agent's /health does not list is not offered (serves).
-pub const ROUTES: &[(&str, &str)] = &[("elements_at", "GET /element"), ("near", "GET /near"), ("user_hand", "GET /user"),
-    ("user_escapes", "GET /esc"), ("listen", "POST /listen"), ("hears", "GET /listen"), ("inbox", "GET /inbox"),
-    ("sign_in", "POST /signin"), ("providers", "POST /show"), ("show", "POST /show"), ("chat", "POST /show"),
-    ("subtitle", "POST /show"), ("voice", "POST /show")];
+pub const ROUTES: &[(&str, &str)] = &[("elements_at", route::ELEMENT), ("near", route::NEAR),
+    ("user_hand", route::USER), ("user_escapes", route::ESC), ("listen", route::LISTEN), ("hears", route::HEARS),
+    ("inbox", route::INBOX), ("sign_in", route::SIGN_IN), ("providers", route::SHOW), ("show", route::SHOW),
+    ("chat", route::SHOW), ("subtitle", route::SHOW), ("voice", route::SHOW), ("elements", route::ELEMENTS)];
 
 /// The permissions an agent still needs by its /health: the microphone's only when it is to be listened to.
 pub fn lacks(health: &Json, voice: bool) -> Vec<String> {
@@ -90,12 +91,15 @@ pub struct Options {
     /// written the quick way: the stream and the smaller squares are for a link that is slow, and would have the agent
     /// write pictures all along, whatever the user watches meanwhile.
     pub here: bool,
+    /// The list of the front window's controls where the agent reads it (it lists GET /elements). Off, the agent is
+    /// taken for one that does not: its /health is read without that route (kalino live --controls off).
+    pub list: bool,
 }
 
 impl Default for Options {
     fn default() -> Options {
         Options { token: String::new(), timeout: Duration::from_secs(60), jpeg: true, width: 0, elements: false,
-                  overlay: true, tiles: true, check: false, push: true, codec: "webp".into(), here: false }
+                  overlay: true, tiles: true, check: false, push: true, codec: "webp".into(), here: false, list: true }
     }
 }
 
@@ -132,8 +136,13 @@ fn element(e: &Value) -> Result<Element, Trouble> {
         _ => None,
     };
     let actions = e.get("actions").and_then(Value::as_array).map(|a| a.iter().map(py::str_of).collect()).unwrap_or_default();
-    Ok(Element { r#ref: e.get("ref").map_or(String::new(), py::str_of), role: s("role"), label: s("label"), value: s("value"),
-                 frame, actions, selected: e.get("selected").map_or(false, py::truthy), ..Element::default() })
+    let mut read = Element { r#ref: e.get("ref").map_or(String::new(), py::str_of), role: s("role"), label: s("label"),
+                             value: s("value"), frame, actions, selected: e.get("selected").map_or(false, py::truthy),
+                             ..Element::default() };
+    if secret(&read.role) {
+        read.value.clear();                     // a password field's value is not kept, whatever the agent sent
+    }
+    Ok(read)
 }
 
 /// The /watch stream as the core keeps it: opened by a look that wants a picture, or when the user begins to speak (a
@@ -181,7 +190,7 @@ pub struct AgentDesktop {
 impl Inner {
     /// One request on this thread's connection: the answer's JSON, and the squares it carries (an answer in squares
     /// is its JSON, a newline, then the squares as one picture).
-    fn exchange(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(Json, Vec<u8>), Trouble> {
+    fn exchange_at(&self, method: &str, path: &str, body: Option<&Value>) -> Result<(Json, Vec<u8>), Trouble> {
         let answer = self.link.call(method, path, body)?;
         self.received.store(answer.body.len(), Ordering::SeqCst);
         if answer.kind == SQUARES {
@@ -192,14 +201,21 @@ impl Inner {
         Ok((answer.json()?, Vec::new()))
     }
 
-    fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Json, Trouble> {
-        Ok(self.exchange(method, path, body)?.0)
+    /// A request on one of the agent's routes (agent::route) with its query ("" for none), as exchange_at.
+    fn exchange(&self, on: &'static str, query: &str, body: Option<&Value>) -> Result<(Json, Vec<u8>), Trouble> {
+        let (method, path) = route::parts(on);
+        if query.is_empty() { self.exchange_at(method, path, body) } else {
+            self.exchange_at(method, &format!("{path}?{query}"), body) }
     }
 
-    /// GET /near's answer at `path` (its query made): what says something near the point, each with its frame, and
-    /// whether the agent read it in part (NEAR_PARTIAL); its ms kept with the lookups.
-    fn near(&self, path: &str) -> Result<(Vec<Element>, bool), Trouble> {
-        let d = self.call("GET", path, None)?;
+    fn call(&self, on: &'static str, query: &str, body: Option<&Value>) -> Result<Json, Trouble> {
+        Ok(self.exchange(on, query, body)?.0)
+    }
+
+    /// GET /near's answer to `query`: what says something near the point, each with its frame, and whether the agent
+    /// read it in part (PARTIAL); its ms kept with the lookups.
+    fn near(&self, query: &str) -> Result<(Vec<Element>, bool), Trouble> {
+        let d = self.call(route::NEAR, query, None)?;
         self.lookups.lock().unwrap().push(d.get("ms").cloned().unwrap_or(Value::Null));
         let near = d.get("near").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
         let found = near.iter().map(|e| {
@@ -207,7 +223,7 @@ impl Inner {
             e.insert("ref".into(), json!(""));
             element(&Value::Object(e))
         }).collect::<Result<Vec<Element>, Trouble>>()?;
-        Ok((found, d.get(NEAR_PARTIAL).map_or(false, py::truthy)))
+        Ok((found, d.get(PARTIAL).map_or(false, py::truthy)))
     }
 
     fn closed(&self) -> bool {
@@ -312,7 +328,7 @@ impl Inner {
         if self.o.check {
             q.push(("check", json!(1)));
         }
-        let path = format!("/watch?{}", query(&q));
+        let path = format!("{}?{}", route::parts(route::WATCH).1, query(&q));
         while self.reading_on(opening) {
             match self.follow(&path, opening) {
                 Ok(true) => return,                     // no stream here, or closed
@@ -346,7 +362,7 @@ impl Inner {
             return Ok(true);
         }
         if s.status != 200 {
-            return Err(Trouble::Answer(format!("/watch answered {}", s.status)));
+            return Err(Trouble::Answer(format!("{} answered {}", route::parts(route::WATCH).1, s.status)));
         }
         let mut first = true;
         while self.reading_on(opening) {
@@ -374,7 +390,19 @@ impl Inner {
         if self.o.here { "png" } else { &self.o.codec }
     }
 
-    /// How the picture is wanted, for /observe's query and a look's body.
+    /// Whether the agent serves what a method of the desktop asks (one of ROUTES): its /health lists that route. Until
+    /// /health has been read, every route is served (an agent of 0.2.0 lists none), but the list of the front window's
+    /// controls, newer than the list of routes: an agent reads that only where it says so.
+    fn serves(&self, name: &str) -> bool {
+        let routes = self.routes.lock().unwrap();
+        match (routes.as_ref(), ROUTES.iter().find(|(n, _)| *n == name)) {
+            (Some(listed), Some((_, route))) => listed.contains(*route),
+            _ => name != "elements",
+        }
+    }
+
+    /// How the picture is wanted, for /observe's query and a look's body: the front window's controls with it where
+    /// the agent reads them (it lists GET /elements), for the list beside the picture.
     fn ask(self: &Arc<Self>) -> Vec<(&'static str, Value)> {
         if self.push.load(Ordering::SeqCst) {
             self.watched();
@@ -394,6 +422,9 @@ impl Inner {
         }
         if self.o.check {
             q.push(("check", json!(1)));
+        }
+        if self.serves("elements") {
+            q.push(("elements", json!(1)));
         }
         q
     }
@@ -444,6 +475,7 @@ impl Inner {
             .ok_or_else(|| Trouble::Missing("a reading without its screen".into()))?;
         Ok(Observation { obs_id: obs_id.into(), t: Num::Float(t), clock: s("clock"), tz: s("tz"), frontmost: s("frontmost"),
                          focused: s("focused"), windows, elements,
+                         elements_partial: d.get(ELEMENTS_PARTIAL).is_some_and(py::truthy),
                          screen: Screen { width: Num::Float(number(screen.first())?), height: Num::Float(number(screen.get(1))?),
                                           scale: Num::Float(float(d.get("scale"), 1.0)), origin: "top-left".into() },
                          image: path.display().to_string() })
@@ -468,7 +500,7 @@ impl Inner {
     }
 
     fn run(&self, body: Json) -> Result<(Json, Vec<u8>), Trouble> {
-        let (d, strip) = self.exchange("POST", "/run", Some(&Value::Object(body)))?;
+        let (d, strip) = self.exchange(route::RUN, "", Some(&Value::Object(body)))?;
         if d.get("ok").map_or(false, py::truthy) {
             let mut wait = json!({"waited": float(d.get("waited"), 0.0), "changed": d.get("changed").map_or(false, py::truthy),
                                   "grabs": d.get("grabs").cloned().unwrap_or(Value::Null)});
@@ -500,7 +532,7 @@ impl Inner {
                     if sender.closed() {
                         return;
                     }
-                    let _ = sender.call("POST", "/show", Some(&what));
+                    let _ = sender.call(route::SHOW, "", Some(&what));
                     sender.pending.fetch_sub(1, Ordering::SeqCst);
                 }
             });
@@ -534,8 +566,12 @@ fn error(d: &Json) -> String {
     d.get("error").map_or(String::new(), py::str_of)
 }
 
-/// How an action the agent ran went: done, saying how far a scroll it cut short went (SCROLLED); or failed, and why.
+/// How an action the agent ran went: done, saying how far a scroll it cut short went (SCROLLED); or failed, and why;
+/// or, where the control its target named is one the agent no longer knows, STALE, nothing done.
 fn outcome(a: &Action, d: &Json) -> Outcome {
+    if !ok(d) && d.get(STALE).is_some_and(py::truthy) {
+        return (STALE.into(), error(d));
+    }
     if !ok(d) {
         return failed(&error(d));
     }
@@ -575,7 +611,7 @@ impl AgentDesktop {
 
     /// A request to the agent as it is, for what has no method of its own: its JSON answer.
     pub fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Json, Trouble> {
-        self.inner.call(method, path, body)
+        Ok(self.inner.exchange_at(method, path, body)?.0)
     }
 
     /// The last pictures that came in squares, SQUARES_KEPT at most, the oldest first: how many squares came ("all":
@@ -623,11 +659,10 @@ impl Desktop for AgentDesktop {
         let _one = i.pictures.lock().unwrap_or_else(|e| e.into_inner());
         for attempt in 0..2 {
             let mut q = i.ask();
-            if i.o.elements {
+            if i.o.elements && !q.iter().any(|(k, _)| *k == "elements") {     // asked for, of /observe alone
                 q.push(("elements", json!(1)));
             }
-            let path = if q.is_empty() { "/observe".to_string() } else { format!("/observe?{}", query(&q)) };
-            let (d, strip) = i.exchange("GET", &path, None)?;
+            let (d, strip) = i.exchange(route::OBSERVE, &query(&q), None)?;
             match i.reading(obs_id, t, &d, &strip) {
                 Err(Trouble::Picture(_)) if attempt == 0 => continue,   // squares for a picture no longer held: all
                 done => return done,
@@ -641,7 +676,7 @@ impl Desktop for AgentDesktop {
     }
 
     fn focused(&self) -> Result<(String, String), Trouble> {
-        let d = self.inner.call("GET", "/focus", None)?;
+        let d = self.inner.call(route::FOCUS, "", None)?;
         Ok((d.get("window").map_or(String::new(), py::str_of), d.get("app").and_then(Value::as_str).unwrap_or("").into()))
     }
 
@@ -658,11 +693,7 @@ impl Desktop for AgentDesktop {
     }
 
     fn serves(&self, name: &str) -> bool {
-        let routes = self.inner.routes.lock().unwrap();
-        match (routes.as_ref(), ROUTES.iter().find(|(n, _)| *n == name)) {
-            (Some(listed), Some((_, route))) => listed.contains(*route),
-            _ => true,
-        }
+        self.inner.serves(name)
     }
 
     fn execute_look(&self, a: &Action, obs_id: &str, t: f64) -> Result<(Outcome, Option<Observation>), Trouble> {
@@ -678,7 +709,7 @@ impl Desktop for AgentDesktop {
             body.extend(i.shown(a));
             let (d, strip) = i.run(body)?;
             if !ok(&d) {
-                return Ok((failed(&error(&d)), None));
+                return Ok((outcome(a, &d), None));    // one that names a control the agent no longer knows: STALE
             }
             let look = d.get("look").and_then(Value::as_object).cloned().unwrap_or_default();
             match i.reading(obs_id, t, &look, &strip) {
@@ -691,7 +722,7 @@ impl Desktop for AgentDesktop {
     }
 
     fn settled(&self) -> Result<bool, Trouble> {
-        let d = self.inner.call("GET", "/settled", None)?;
+        let d = self.inner.call(route::SETTLED, "", None)?;
         let rest: Json = ["moved", "waited", "changed", "grabs"].iter()
             .map(|k| (k.to_string(), d.get(*k).cloned().unwrap_or(Value::Null))).collect();
         self.inner.rests.note(&rest);
@@ -701,23 +732,23 @@ impl Desktop for AgentDesktop {
     /// The controls at a point of the screen, the deepest first, up to their window, as the agent reads them from
     /// Accessibility; none when it may not.
     fn elements_at(&self, x: f64, y: f64) -> Result<Vec<Element>, Trouble> {
-        let d = self.inner.call("GET", &format!("/element?x={}&y={}", x as i64, y as i64), None)?;
+        let d = self.inner.call(route::ELEMENT, &format!("x={}&y={}", x as i64, y as i64), None)?;
         self.inner.lookups.lock().unwrap().push(d.get("ms").cloned().unwrap_or(Value::Null));
         element_path(&d).map_err(Trouble::Value)
     }
 
     /// What says something (a text, a title, a description) within `reach` points of a point of the screen, with its
-    /// frame, as the agent reads it from Accessibility; none when it may not, nor where it read in part (NEAR_PARTIAL):
+    /// frame, as the agent reads it from Accessibility; none when it may not, nor where it read in part (PARTIAL):
     /// with one of two buttons of a name missing, the other would look like the one meant (judge's aim).
     fn near(&self, x: f64, y: f64, reach: f64) -> Result<Vec<Element>, Trouble> {
-        let (found, partial) = self.inner.near(&format!("/near?x={}&y={}&reach={}", x as i64, y as i64, reach as i64))?;
+        let (found, partial) = self.inner.near(&format!("x={}&y={}&reach={}", x as i64, y as i64, reach as i64))?;
         Ok(if partial { Vec::new() } else { found })
     }
 
-    /// near() read for no longer than `budget` (NEAR_BUDGET), and whether the agent says it read in part (NEAR_PARTIAL);
+    /// near() read for no longer than `budget` (BUDGET), and whether the agent says it read in part (PARTIAL);
     /// an agent that knows no budget reads all within reach, or nothing.
     fn near_within(&self, x: f64, y: f64, reach: f64, budget: Duration) -> Result<(Vec<Element>, bool), Trouble> {
-        self.inner.near(&format!("/near?x={}&y={}&reach={}&{NEAR_BUDGET}={}", x as i64, y as i64, reach as i64,
+        self.inner.near(&format!("x={}&y={}&reach={}&{BUDGET}={}", x as i64, y as i64, reach as i64,
                                  budget.as_millis()))
     }
 
@@ -725,7 +756,7 @@ impl Desktop for AgentDesktop {
     /// how many of those were clicks, scrolls or keys: answered once the first is more than `after` (at once for -1),
     /// or when the agent's 20 s wait is over.
     fn user_hand(&self, after: i64) -> Result<Option<(i64, i64)>, Trouble> {
-        let d = self.inner.call("GET", &format!("/user?after={after}"), None)?;
+        let d = self.inner.call(route::USER, &format!("after={after}"), None)?;
         if !d.contains_key("moves") {                  // Python reads answer["moves"]: a KeyError, not a bad number
             return Err(Trouble::Missing("an answer without moves".into()));
         }
@@ -737,7 +768,7 @@ impl Desktop for AgentDesktop {
     /// for -1), or when the agent's 20 s wait is over. None when the agent cannot hear keys (Input Monitoring not
     /// allowed).
     fn user_escapes(&self, after: i64) -> Result<Option<(i64, i64)>, Trouble> {
-        let d = self.inner.call("GET", &format!("/esc?after={after}"), None)?;
+        let d = self.inner.call(route::ESC, &format!("after={after}"), None)?;
         esc_counts(&d).map_err(Trouble::Value)
     }
 
@@ -752,7 +783,7 @@ impl Desktop for AgentDesktop {
         if let Some(f) = &e.frame {
             body["box"] = json!([f.x, f.y, f.w, f.h]);
         }
-        match self.inner.call("POST", "/show", Some(&body)) {
+        match self.inner.call(route::SHOW, "", Some(&body)) {
             Err(Trouble::Link(Fault::Link(_))) => Ok(()),
             said => said.map(|_| ()),
         }
@@ -787,7 +818,7 @@ impl Desktop for AgentDesktop {
             let text = i.subtitle.lock().unwrap().clone().unwrap_or_default();
             let n = text.chars().count();
             let tail: String = text.chars().skip(n.saturating_sub(SUBTITLE_CHARS)).collect();
-            let _ = i.call("POST", "/show", Some(&json!({"caption": tail})));
+            let _ = i.call(route::SHOW, "", Some(&json!({"caption": tail})));
             let mut waiting = i.subtitle.lock().unwrap();
             if waiting.as_deref() == Some(text.as_str()) {
                 *waiting = None;
@@ -807,22 +838,36 @@ impl Desktop for AgentDesktop {
             Some(s) => json!({"on": on, "unless_within": s}),
             None => json!({"on": on}),
         };
-        self.inner.call("POST", "/listen", Some(&body)).map(|_| ())
+        self.inner.call(route::LISTEN, "", Some(&body)).map(|_| ())
     }
 
     fn hears(&self) -> Result<bool, Trouble> {
-        Ok(self.inner.call("GET", "/listen", None)?.get("hears") != Some(&Value::Bool(false)))
+        Ok(self.inner.call(route::HEARS, "", None)?.get("hears") != Some(&Value::Bool(false)))
     }
 
     fn ear(&self) -> Result<(bool, bool), Trouble> {
-        let got = self.inner.call("GET", "/listen", None)?;
+        let got = self.inner.call(route::HEARS, "", None)?;
         Ok((got.get("hears") != Some(&Value::Bool(false)), got.get("always") != Some(&Value::Bool(false))))
+    }
+
+    /// The front window's controls as the agent reads them now (GET /elements), with whether the reading was cut short
+    /// and the window and app in front; None from an agent that does not list that route.
+    fn elements(&self) -> Result<Option<Controls>, Trouble> {
+        if !self.inner.serves("elements") {
+            return Ok(None);
+        }
+        let d = self.inner.call(route::ELEMENTS, "", None)?;
+        let read = d.get("elements").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default().iter()
+            .map(element).collect::<Result<Vec<_>, Trouble>>()?;
+        let s = |k: &str| d.get(k).map_or(String::new(), py::str_of);
+        Ok(Some(Controls { elements: read, partial: d.get(ELEMENTS_PARTIAL).is_some_and(py::truthy),
+                           focused: s("focused"), frontmost: s("frontmost") }))
     }
 
     /// What the user did in the agent's menu since event `after` (-1: none yet, from now on), waiting a while for some:
     /// (the last event's number, the events). None from an agent without a menu to read (an older one).
     fn inbox(&self, after: i64) -> Result<Option<(i64, Vec<Value>)>, Trouble> {
-        let d = match self.inner.call("GET", &format!("/inbox?after={after}"), None) {
+        let d = match self.inner.call(route::INBOX, &format!("after={after}"), None) {
             Err(Trouble::Link(Fault::NotJson(_))) => return Ok(None),
             d => d?,
         };
@@ -832,13 +877,17 @@ impl Desktop for AgentDesktop {
     }
 
     fn providers(&self, status: &Value) -> Result<(), Trouble> {
-        self.inner.call("POST", "/show", Some(&json!({"providers": status}))).map(|_| ())
+        self.inner.call(route::SHOW, "", Some(&json!({"providers": status}))).map(|_| ())
+    }
+
+    fn config(&self, items: &Value, language: &str) -> Result<(), Trouble> {
+        self.inner.call(route::SHOW, "", Some(&json!({"config": items, "language": language}))).map(|_| ())
     }
 
     /// Opens a sign-in page in the browser on the agent's machine, its answer caught there on 127.0.0.1:port at `path`
     /// and handed on through the inbox ({"kind": "signin", "query"}).
     fn sign_in(&self, url: &str, port: u16, path: &str) -> Result<(), Trouble> {
-        let d = self.inner.call("POST", "/signin", Some(&json!({"url": url, "port": port, "path": path})))?;
+        let d = self.inner.call(route::SIGN_IN, "", Some(&json!({"url": url, "port": port, "path": path})))?;
         if ok(&d) {
             return Ok(());
         }
@@ -849,9 +898,10 @@ impl Desktop for AgentDesktop {
     /// What the agent can and may do: its permissions ("missing" names the ones not granted), whether it is capturing
     /// the screen, the routes it serves (serves reads them).
     fn health(&self) -> Result<Json, Trouble> {
-        let d = self.inner.call("GET", "/health", None)?;
+        let d = self.inner.call(route::HEALTH, "", None)?;
         if let Some(Value::Array(routes)) = d.get("routes") {
-            *self.inner.routes.lock().unwrap() = Some(routes.iter().map(py::str_of).collect());
+            let served = routes.iter().map(py::str_of).filter(|r| self.inner.o.list || r != route::ELEMENTS);
+            *self.inner.routes.lock().unwrap() = Some(served.collect());
         }
         Ok(d)
     }

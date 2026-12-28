@@ -3,7 +3,8 @@
 //! host is (hosts), the file lock every system has (locks), where things are kept (places), secrets in files of their
 //! own (vault), the user's language (lang), a key's one name (keys), the messages that cross a boundary (protocol),
 //! what users say to stop or go on and the lines the core shows (lexicon), and screenshots compared, cut, resized and
-//! written (frames). The action table, the agent's wire format and its pictures are the agent crate's, used from there.
+//! written (frames). The action table, the agent's wire format and its pictures are the wire crate's (crates/wire),
+//! used from there.
 //!
 //! The modules, each using only those above it.
 

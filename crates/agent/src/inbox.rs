@@ -62,3 +62,7 @@ impl Inbox {
         out
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/rust/inbox.rs"]
+mod tests;

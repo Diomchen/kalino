@@ -2,13 +2,15 @@
 //! defined here, once: events go into the core and effects come out of it. A message's JSON form is Python's
 //! json.dumps(to_wire(m), ensure_ascii=False), byte for byte: its fields in their order, each written even when it
 //! holds its default, a number as the int or the float it came as, then "type". The action kinds and the args each
-//! needs are the agent crate's table (crates/agent's action.rs), the one the agents run.
+//! needs are the wire crate's table (crates/wire's action.rs), the one the agents run.
 //!
 //! Conventions: times are session-clock seconds. Geometry is in global screen points with a top-left origin, as the
-//! Accessibility API reports it. Element refs are opaque and valid only inside the observation that produced them.
+//! Accessibility API reports it. Element refs are opaque: an agent that lists GET /elements keeps a control's ref from
+//! one reading to the next (crates/agent's controls::Refs), another only inside the observation that produced it.
 
 use crate::{json, keys, py};
-use kalino_agent_core::action as agent;
+use kalino_wire::action::{needs, targeted, KINDS};
+use kalino_wire::controls::{secret, INFO_KEYS, SORT_ORDERS};
 use serde::de::{self, Deserializer, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
@@ -16,7 +18,7 @@ use std::fmt;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 /// An action's args, an element's info, what an action expects: plain JSON, as the agents' wire has it.
-pub use kalino_agent_core::wire::Json;
+pub use kalino_wire::wire::Json;
 
 pub const PROTOCOL_VERSION: &str = "0.1";
 
@@ -209,12 +211,6 @@ impl Rect {
 
 // --------------------------------------------------------------- observation
 
-/// What an element's `info` may carry besides its accessibility attributes: the file or folder a Finder row or
-/// sidebar item stands for (path), that file's modification time, ISO 8601 with a UTC offset (modified), the text of
-/// Finder's kind column, such as "PDF Document" (kind), a column header's sort order, AXSortDirection (sort).
-pub const INFO_KEYS: &[&str] = &["path", "modified", "kind", "sort"];
-pub const SORT_ORDERS: &[&str] = &["asc", "desc"];
-
 /// One node of the focused window's pruned accessibility tree.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -239,6 +235,14 @@ pub struct Element {
     /// keys from INFO_KEYS
     #[serde(default, deserialize_with = "info")]
     pub info: Json,
+}
+
+impl Element {
+    /// What it is called: its label, or where it has none its value (none for a password field: the agents' secret).
+    pub fn called(&self) -> &str {
+        let label = self.label.trim();
+        if !label.is_empty() || secret(&self.role) { label } else { self.value.trim() }
+    }
 }
 
 /// An element's info, its keys and sort order checked.
@@ -301,15 +305,14 @@ pub struct Observation {
     pub windows: Vec<Window>,
     /// the focused window only
     pub elements: Vec<Element>,
+    /// the agent read fewer controls than there are (its cap or its time ran out)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elements_partial: bool,
     pub screen: Screen,
     /// file holding the screen picture this observation saw, "" for none
     #[serde(default)]
     pub image: String,
 }
-
-/// Steps whose keys reach whatever window is in front: they go only with the window they are for in front (the
-/// runtime's held_from, and the agent itself right before it presses them, told that window in the action it is sent).
-pub const PRESSES: [&str; 5] = ["type", "keys", "key_down", "key_up", "set_value"];
 
 /// The window that shows at a point of the screen, of `windows` front to back (an observation's): the first whose frame
 /// holds it.
@@ -368,26 +371,11 @@ fn matches(e: &Element, want: &Value) -> bool {
 
 // ------------------------------------------------------------------- actions
 
-/// The kinds of action, the agent crate's (which runs them). The last five of the first twelve act on what the
-/// screen shows, in screen pixels: click (x, y, optional button left|right|middle and count 1 to 3), move (x, y),
-/// drag (to x, y from where the pointer is), type (text at the focus), scroll (amount, up is positive; optional axis
-/// "h"), and wait (seconds). seq runs several of the others one after another as one action (a reply that made
-/// several calls): args {"steps": [{"kind": ..., "args": {...}}, ...]}, read through step_parts.
-pub use agent::KINDS as ACTION_KINDS;
-
 /// Aimed at the focused window: void once focus moves elsewhere.
 pub const WINDOW_BOUND: &[&str] = &["press", "select", "set_value", "keys", "click", "move", "drag", "type", "scroll",
     "key_down", "key_up", "mouse_down", "mouse_up"];
 /// Their target is an element ref from the observation.
 pub const ELEMENT_BOUND: &[&str] = &["press", "select", "set_value"];
-
-/// The args each kind needs: the agent crate's table. A click, mouse_down or mouse_up without x and y happens where
-/// the pointer is.
-pub use agent::needs;
-
-/// Whether a kind needs a target, the agent crate's rule: those aimed at an element (ELEMENT_BOUND), and open_with's
-/// file.
-pub use agent::targeted;
 
 /// The longest block of steps `period` looks for.
 pub const LONGEST_LOOP: usize = 4;
@@ -439,7 +427,7 @@ pub fn ran_in_part_of(reason: &str) -> Option<(usize, usize, String)> {
 /// What the model hears of a wait it asked for, once it is over: how long it lasted. A step that ran says how it ran
 /// where the screen may not show it; the steps of a batch that say so, one after another.
 pub const WAITED: &str = "Waited {seconds} seconds.";
-/// What the model hears of a scroll its executor cut short (kalino_agent_core's MOST_NOTCHES): how far it went.
+/// What the model hears of a scroll its executor cut short (kalino_wire's MOST_NOTCHES): how far it went.
 pub const SCROLLED: &str = "Scrolled {done} of the {asked} notches asked.";
 
 /// WAITED said of a wait of `seconds`, to a tenth of a second.
@@ -466,6 +454,23 @@ pub fn named_as(args: &Json) -> Option<String> {
 /// Why a batch stops before a click that gives neither a point nor a name (named_as): nothing says where it goes, and
 /// it is not made where the pointer happens to be.
 pub const NO_TARGET: &str = "click {n} gives neither a point nor a name";
+
+/// A step's fields for the controls the agent reads in the window in front: a click's control by its number in the list
+/// beside the screenshot (CONTROL; the planner gives it the control's REF once it has found it there), and a wait's
+/// control by its label (UNTIL) and its role in the list's words (ROLE).
+pub const CONTROL: &str = "control";
+pub const REF: &str = "ref";
+pub const UNTIL: &str = "until";
+pub const ROLE: &str = "role";
+
+/// Why a batch stops at a click whose control number is not in the list that went with the screenshot.
+pub const NO_CONTROL: &str = "click {n} names control [{control}], which the list beside the screenshot does not have";
+
+/// What a wait for a control says once one of that name is on the screen, and why a batch stops when none comes in time
+/// or the app in front changes meanwhile.
+pub const CAME: &str = "{name} came after {seconds} seconds.";
+pub const NOT_COME: &str = "no {name} came within {seconds} seconds";
+pub const APP_CHANGED: &str = "the app in front became {app} while waiting for {name}";
 
 /// Why a batch stops before a click that names what it clicks where neither the control under it nor one near it has
 /// that name after the steps before it (judge's found).
@@ -511,16 +516,6 @@ pub fn named_why(why: &str, n: usize, name: &str) -> String {
 pub fn named_several(why: &str, n: usize, name: &str, count: usize) -> String {
     py::format(why, &[("n", &n.to_string()), ("name", &py::repr_str(name)), ("count", &count.to_string())])
 }
-
-/// GET /near?x=&y=&reach=&budget= (the agents' API, crates/agent's agent.rs and controls.rs, and the Mac's): what bears
-/// a name within `reach` of the point (x, y), in logical units, as {"near": [{role, label, value, frame}], "ms": n},
-/// each frame the part of the control that shows. `budget` (NEAR_BUDGET) is how many milliseconds the agent may spend
-/// reading (150 where it is left out); the answer has "partial": true (NEAR_PARTIAL) besides where controls were still
-/// to be read when the budget, or the agent's limit on how many it reads (4 a millisecond), ended the reading: what was
-/// read comes then. A reach whose square covers the screen (window_reach, the diagonal) reads the window with the
-/// keyboard's focus whole, from (NO_POINT, NO_POINT) too, for a click that gives no point. An agent that knows no budget
-/// reads as it did, and its answer is read as before.
-pub use kalino_agent_core::controls::{window_reach, BUDGET as NEAR_BUDGET, NO_POINT, PARTIAL as NEAR_PARTIAL};
 
 /// CHANGED_UNDER said of a batch.
 pub fn changed_under(n: usize, why: &str) -> String {
@@ -641,7 +636,7 @@ pub fn check_decision(d: &Decision) -> String {
         return String::new();
     }
     let Some(s) = &d.step else { return "act without a step".into() };
-    if !ACTION_KINDS.contains(&s.kind.as_str()) {
+    if !KINDS.contains(&s.kind.as_str()) {
         return format!("unknown action {}", py::repr_str(&s.kind));
     }
     if s.kind == "seq" {
@@ -650,7 +645,7 @@ pub fn check_decision(d: &Decision) -> String {
             return "seq without steps".into();
         }
         for (kind, args) in &steps {
-            if kind == "seq" || !ACTION_KINDS.contains(&kind.as_str()) {
+            if kind == "seq" || !KINDS.contains(&kind.as_str()) {
                 return format!("unknown action {} in seq", py::repr_str(kind));
             }
             if targeted(kind) {
@@ -1025,6 +1020,10 @@ pub struct Plan {
     /// the last transcript entry is still being spoken
     #[serde(default)]
     pub partial: bool,
+    /// partial, and its words have held still (the core's pause_is_done): the model is told them as they are, not that
+    /// the user is still speaking. Not one of Python's: written only when set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
     /// how many utterances the session heard before the transcript's first: each utterance's number, so a planner
     /// tells a new one from more of the one before
     #[serde(default)]

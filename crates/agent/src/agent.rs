@@ -7,11 +7,19 @@
 //!                    in the answer where a scroll went n notches, less far than asked: action::MOST_NOTCHES)
 //!                    {"watch": 2.0}                     a wait that ends as soon as the screen changes and rests
 //!                    {"action": {...}, "look": true}     answers once the action has taken effect, with "look": the
-//!                                                       screen as /observe gives it
+//!                                                       screen as /observe gives it (with the list of controls where
+//!                                                       the body has "elements": true)
+//!                    an action whose target is a ref of the list that the last readings did not give answers
+//!                    {"ok": false, "stale": true, "error"} (wire::stale)
 //!     GET  /settled                                     -> {"moved": bool, ...} once the screen has come to rest
 //!                                                          after the last look
 //!     GET  /observe[?format=jpeg][&width=N][&elements=1] -> {"image", "format", "screen": [w, h], "scale",
 //!                                                          "focused", "frontmost", "windows", "clock", "tz"}
+//!                                                       (with "elements" and "elements_partial" as /elements has them)
+//!     GET  /elements                                    -> {"elements": [...], "focused", "frontmost"
+//!                                                          [, "elements_partial": true]}: the front window's controls,
+//!                                                          each with a ref held across readings (controls::Refs),
+//!                                                          where the desktop reads them (Desktop::reads_elements)
 //!     GET  /observe?tiles=1&base=F[&check=1]            the picture as the squares that changed since picture F
 //!                                                       (all of them when the agent no longer has F): the JSON, a
 //!                                                       newline, then the squares as one PNG
@@ -31,7 +39,7 @@
 //! ```
 
 use crate::action::{Action, SCROLLED};
-use crate::controls::{budget_of, BUDGET};
+use crate::controls::{budget_of, BUDGET, ELEMENTS_PARTIAL};
 use crate::desktop::Desktop;
 use crate::duplex;
 use crate::frame::{changed_tiles, rgb_sum, strip, tile_grid, written, Frame, Region};
@@ -43,22 +51,26 @@ use crate::loudness::Loudness;
 use crate::picture::{format_of, Format};
 use crate::push::Viewer;
 use crate::rest::{self, Eyes, Rest};
+use crate::route;
 use crate::sign_in::SignInCatch;
-use crate::wire::{self, bad, base64, millis, monotonic, Error, Json};
+use crate::wire::{self, bad, base64, millis, monotonic, Error, Json, PICTURES, SQUARES, STALE};
 use serde_json::{json, Value};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 pub const VERSION: &str = "0.1";
+
+/// How long GET /user, /esc and /inbox hold a question for something to happen before they answer with nothing new,
+/// in seconds.
+pub const HELD: f64 = 20.0;
+
 /// The routes every desktop serves, listed in /health: the core asks only the routes listed there (one it needs and
 /// finds missing, it does without).
-pub const ROUTES: [&str; 15] = ["POST /run", "GET /observe", "GET /watch", "GET /settled", "GET /focus", "GET /user",
-                                "GET /esc", "GET /health", "GET /mic", "GET /state", "GET /listen", "POST /listen",
-                                "GET /inbox", "POST /signin", "POST /show"];
+pub const ROUTES: [&str; 15] = [route::RUN, route::OBSERVE, route::WATCH, route::SETTLED, route::FOCUS, route::USER,
+                                route::ESC, route::HEALTH, route::MIC, route::STATE, route::HEARS, route::LISTEN,
+                                route::INBOX, route::SIGN_IN, route::SHOW];
 /// Those a desktop that reads its controls (Desktop::reads_controls) serves besides.
-pub const CONTROL_ROUTES: [&str; 2] = ["GET /element", "GET /near"];
-pub const SQUARES: &str = "application/x-kalino-squares";
-pub const PICTURES: &str = "application/x-kalino-pictures";
+pub const CONTROL_ROUTES: [&str; 2] = [route::ELEMENT, route::NEAR];
 
 /// The screen still coming to rest after a look: once it has, the answer.
 struct Resting {
@@ -193,7 +205,7 @@ impl Agent {
         let state = what.get("state").and_then(Value::as_str).unwrap_or("").to_string();
         {
             let mut shown = self.shown.lock().unwrap();
-            (shown.0, shown.1) = (line.join(&lang::tr(": ", &[])), state);
+            (shown.0, shown.1) = (lang::joined(&line), state);
         }
         self.changed();
     }
@@ -208,20 +220,23 @@ impl Agent {
             Ok(r) => r,
             Err(Error::Bad(why)) => Response::Json(json!({"ok": false, "error": why}), 400),
             Err(Error::Unable(why)) => Response::ok(json!({"ok": false, "error": why})),
+            Err(Error::Stale(why)) => Response::ok(json!({"ok": false, STALE: true, "error": why})),
         }
     }
 
     /// The routes served here, as "METHOD /path".
     fn routes(&self) -> Vec<&'static str> {
         let controls: &[&str] = if self.desktop.reads_controls() { &CONTROL_ROUTES } else { &[] };
-        ROUTES.iter().chain(controls).copied().collect()
+        let list: &[&str] = if self.desktop.reads_elements() { &[route::ELEMENTS] } else { &[] };
+        ROUTES.iter().chain(controls).chain(list).copied().collect()
     }
 
     fn route(self: &Arc<Self>, req: Request) -> Result<Response, Error> {
         let after = |r: &Request| r.q("after").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
-        Ok(match (req.method.as_str(), req.path.as_str()) {
-            ("POST", "/run") => answer(self.run(wire::decode(&req.body)?)?),
-            ("GET", "/observe") => {
+        let asked = format!("{} {}", req.method, req.path);
+        Ok(match asked.as_str() {
+            route::RUN => answer(self.run(wire::decode(&req.body)?)?),
+            route::OBSERVE => {
                 let mut work = self.work.lock().unwrap();
                 let elements = req.q("elements").map_or(false, wire::text_flag);
                 let generation = self.desktop.generation();
@@ -229,8 +244,18 @@ impl Agent {
                 self.desktop.observed(generation);
                 answer(result)
             }
-            ("GET", "/near" | "/element") if !self.desktop.reads_controls() => not_found(),
-            ("GET", "/near") => {
+            route::ELEMENTS if !self.desktop.reads_elements() => not_found(),
+            route::ELEMENTS => {
+                let _work = self.work.lock().unwrap();
+                let mut out = Json::new();
+                put_list(&mut out, self.desktop.elements());
+                let (window, app) = self.desktop.focus();
+                out.insert("focused".into(), json!(window));
+                out.insert("frontmost".into(), json!(app));
+                Response::ok(Value::Object(out))
+            }
+            route::NEAR | route::ELEMENT if !self.desktop.reads_controls() => not_found(),
+            route::NEAR => {
                 let number = |k, least| req.q(k).and_then(|s| s.parse::<i32>().ok()).filter(|n| *n >= least)
                     .ok_or_else(|| Error::Bad("expected whole numbers x and y, and a nonnegative reach".into()));
                 let (x, y, reach) = (number("x", i32::MIN)?, number("y", i32::MIN)?, number("reach", 0)?);
@@ -239,7 +264,7 @@ impl Agent {
                     None => not_found(),
                 }
             }
-            ("GET", "/element") => {
+            route::ELEMENT => {
                 let coord = |k| req.q(k).and_then(|s| s.parse::<i32>().ok())
                     .ok_or_else(|| Error::Bad("expected x and y".into()));
                 match self.desktop.element_at(coord("x")?, coord("y")?) {
@@ -247,25 +272,25 @@ impl Agent {
                     None => not_found(),
                 }
             }
-            ("GET", "/watch") => self.watch(&req)?,
-            ("GET", "/settled") => Response::ok(Value::Object(self.rested())),
-            ("GET", "/focus") => {
+            route::WATCH => self.watch(&req)?,
+            route::SETTLED => Response::ok(Value::Object(self.rested())),
+            route::FOCUS => {
                 let (window, app) = {
                     let _work = self.work.lock().unwrap();
                     self.desktop.focus()
                 };
                 Response::ok(json!({"window": window, "app": app}))
             }
-            ("GET", "/user") => Response::ok(Value::Object(self.hand.wait(after(&req), 20.0))),
-            ("GET", "/esc") => Response::ok(Value::Object(self.hand.wait_escapes(after(&req), 20.0))),
-            ("GET", "/health") => {
+            route::USER => Response::ok(Value::Object(self.hand.wait(after(&req), HELD))),
+            route::ESC => Response::ok(Value::Object(self.hand.wait_escapes(after(&req), HELD))),
+            route::HEALTH => {
                 let mut h = obj(json!({"ok": true, "version": VERSION, "redraws": self.desktop.redraws().is_some(),
                                         "mic": self.desktop.has_microphone(), "played": self.desktop.has_playing(),
                                         "routes": self.routes()}));
                 h.extend(self.desktop.health());
                 Response::ok(Value::Object(h))
             }
-            ("GET", "/mic") => {
+            route::MIC => {
                 if !self.desktop.has_microphone() {
                     return Ok(Response::Json(json!({"ok": false, "error": "no microphone"}), 404));
                 }
@@ -283,9 +308,9 @@ impl Agent {
                     me.streaming(-1);
                 }))
             }
-            ("GET", "/state") => Response::ok(Value::Object(self.menu_state().dict())),
-            ("GET", "/listen") => Response::ok(Value::Object(self.ear.state())),
-            ("POST", "/listen") => {
+            route::STATE => Response::ok(Value::Object(self.menu_state().dict())),
+            route::HEARS => Response::ok(Value::Object(self.ear.state())),
+            route::LISTEN => {
                 let body = wire::decode(&req.body)?;
                 let on = wire::flag(body.get("on"));
                 match wire::number(body.get("unless_within")) {
@@ -294,11 +319,11 @@ impl Agent {
                 }
                 Response::ok(Value::Object(self.ear.state()))
             }
-            ("GET", "/inbox") => {
+            route::INBOX => {
                 let after = req.q("after").and_then(|v| v.parse::<i64>().ok()).unwrap_or(-1);
-                Response::ok(Value::Object(self.inbox.wait(after, 20.0)))
+                Response::ok(Value::Object(self.inbox.wait(after, HELD)))
             }
-            ("POST", "/signin") => {
+            route::SIGN_IN => {
                 let body = wire::decode(&req.body)?;
                 let text = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("").to_string();
                 let (url, path) = (text("url"), text("path"));
@@ -312,7 +337,7 @@ impl Agent {
                 }
                 Response::ok(json!({"ok": true}))
             }
-            ("POST", "/show") => {
+            route::SHOW => {
                 let what = wire::decode(&req.body)?;
                 if let Some(voice) = what.get("voice") {
                     self.loudness.heed(wire::flag(Some(voice)));
@@ -384,20 +409,30 @@ impl Agent {
                 (Arc::new(self.desktop.grab()?), count)
             }
         };
-        self.state.lock().unwrap().seen = Some((frame.clone(), shows));
-        let picture = Arc::new(self.desktop.composed(&frame, ask.width)?);
-        let viewer = if ask.tiles && ask.push { self.watching(ask.width) } else { None };
-        let (mut out, strip) = if let Some(v) = viewer {
-            let base = work.sent.as_ref().map_or(0, |s| s.0);
-            let (head, bytes) = self.squares(work, &picture, base, v.check)?;
-            v.send(&head, &bytes);
-            (obj(json!({"pushed": true, "frame": head["frame"]})), None)
-        } else if ask.tiles {
-            let (head, bytes) = self.squares(work, &picture, ask.base, ask.check)?;
-            (head, Some(bytes))
-        } else {
-            (self.whole(&picture, ask.jpeg)?, None)
-        };
+        // the list read while the picture is made: the answer waits for the longer of the two
+        let listing = elements.then(|| {
+            let desktop = self.desktop.clone();
+            std::thread::spawn(move || desktop.elements())
+        });
+        let pictured = (|| -> Result<(Json, Option<Vec<u8>>), Error> {
+            self.state.lock().unwrap().seen = Some((frame.clone(), shows));
+            let picture = Arc::new(self.desktop.composed(&frame, ask.width)?);
+            let viewer = if ask.tiles && ask.push { self.watching(ask.width) } else { None };
+            Ok(if let Some(v) = viewer {
+                let base = work.sent.as_ref().map_or(0, |s| s.0);
+                let (head, bytes) = self.squares(work, &picture, base, v.check)?;
+                v.send(&head, &bytes);
+                (obj(json!({"pushed": true, "frame": head["frame"]})), None)
+            } else if ask.tiles {
+                let (head, bytes) = self.squares(work, &picture, ask.base, ask.check)?;
+                (head, Some(bytes))
+            } else {
+                (self.whole(&picture, ask.jpeg)?, None)
+            })
+        })();
+        // the list read to its end however the picture went: no other reading of the controls meanwhile
+        let listed = listing.map(|h| h.join().unwrap_or_default());
+        let (mut out, strip) = pictured?;
         let t1 = monotonic();
         let (w, h, scale) = self.desktop.screen();
         let (focused, frontmost) = self.desktop.focus();
@@ -407,12 +442,13 @@ impl Agent {
         for (k, v) in obj(more) {
             out.entry(k).or_insert(v);
         }
-        if elements {
-            out.insert("elements".into(), Value::Array(self.desktop.elements()));
+        if let Some(list) = listed {
+            put_list(&mut out, list);
         }
         out.insert("ms".into(), json!(millis(monotonic() - t0)));
         Ok((out, strip))
     }
+
 
     /// The whole picture as JPEG or PNG, base64 in the JSON.
     fn whole(&self, picture: &Frame, jpeg: bool) -> Result<Json, Error> {
@@ -557,7 +593,8 @@ impl Agent {
         let mut work = self.work.lock().unwrap();
         self.rested();                                        // a screen still coming to rest after a look ends first
         if wire::flag(req.get("look")) && watch == 0.0 {
-            return self.act_and_look(&mut work, action.as_ref(), PictureAsk::from_body(&req), generation);
+            let elements = wire::flag(req.get("elements"));
+            return self.act_and_look(&mut work, action.as_ref(), PictureAsk::from_body(&req), elements, generation);
         }
         let settle = wire::flag(req.get("settle"));
         let last = self.state.lock().unwrap().seen.clone();
@@ -594,7 +631,8 @@ impl Agent {
     /// Run an action and look at the screen as soon as it has taken effect: once it has changed and held still for
     /// rest::LOOK_REST, or not changed for rest::LOOK_NO_CHANGE. A thread goes on watching until the screen comes
     /// to rest, and /settled says whether it moved on from the look. Called holding `work`.
-    fn act_and_look(self: &Arc<Self>, work: &mut Work, action: Option<&Action>, ask: PictureAsk, generation: u64) -> Result<Answer, Error> {
+    fn act_and_look(self: &Arc<Self>, work: &mut Work, action: Option<&Action>, ask: PictureAsk, elements: bool,
+                    generation: u64) -> Result<Answer, Error> {
         let t0 = monotonic();
         let busy = self.busy()?;
         let count = self.redraw_count();
@@ -608,7 +646,7 @@ impl Agent {
         let waited = r.until(rest::LOOK_REST, rest::LOOK_NO_CHANGE, rest::LONGEST)?;
         let look = r.latest.clone();                          // small changes too: a ticked box, a digit typed
         let (grabs, was_changed) = (r.grabs, r.changed);
-        let (reading, strip) = self.reading(work, Some((look.clone(), r.seen)), ask, false)?;
+        let (reading, strip) = self.reading(work, Some((look.clone(), r.seen)), ask, elements)?;
         let resting = Arc::new(Resting { answer: Mutex::new(None), cond: Condvar::new() });
         self.state.lock().unwrap().resting = Some(resting.clone());
         std::thread::spawn(move || {
@@ -645,5 +683,14 @@ fn answer((d, strip): Answer) -> Response {
             Response::Bytes(SQUARES, body)
         }
         None => Response::ok(Value::Object(d)),
+    }
+}
+
+/// The list of the front window's controls (Desktop::elements) put in an answer: "elements", and "elements_partial"
+/// where it was cut short.
+fn put_list(out: &mut Json, (list, cut): (Vec<Value>, bool)) {
+    out.insert("elements".into(), Value::Array(list));
+    if cut {
+        out.insert(ELEMENTS_PARTIAL.into(), json!(true));
     }
 }

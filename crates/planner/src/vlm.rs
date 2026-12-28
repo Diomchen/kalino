@@ -8,21 +8,23 @@
 //! few at a time. With dialect "qwen4" the same conversation goes out in Qwen4's own message format.
 
 use crate::brief::{how_it_ran, noted, shortcuts_said, taken};
-use crate::brief::{click_of, folded, int_of, is_talk, laid_out, lines, miscalled, named, not_carried_out, number, only_waits,
+use crate::brief::{click_of, folded, int_of, is_talk, laid_out, lines, miscalled, named, not_carried_out, number,
                    open_app, own_tools, round_and_round, round_of, identity, screen_date, spoken_over, to_type,
-                   wait_seconds, yes_answer, yes_question, check_answer, done_question, every, found, open_app_tool,
+                   yes_answer, yes_question, check_answer, done_question, every, found, open_app_tool,
                    replaced, Begins, Call, Failed, GivenUp, Heard, Machine, Planner, Tool, Writing, ALONGSIDE_TEXT,
                    BATCH_TEXT, COLLAPSED, SPEECH_TEXT, TALK_QUESTION, UNFINISHED, WATCH_TEXT};
-use kalino_agent_core::frame::Frame;
+use crate::brief::{control_of, controls, controls_text, found_controls, typed_into, waited, CONTROL_TEXT, ROLE_TEXT,
+                   TYPE_CONTROL_TEXT, UNTIL_TEXT};
 use kalino_base::frames::{changed_parts, data_url, glance, pixels_of, same_screen, shrunk, Grey, Part};
 use kalino_base::json::{self as pyjson, PLAIN, WIRE};
 use kalino_base::lang::tr;
 use kalino_base::lexicon::{bare, thing_clicked};
-use kalino_base::protocol::{check_decision, period, CheckDone, CheckYes, Decision, Json, Plan, Record, Step,
-                            LONGEST_LOOP, OFF_SCREEN};
+use kalino_base::protocol::{check_decision, period, step_parts, CheckDone, CheckYes, Decision, Json, Observation, Plan,
+                            Record, Step, CONTROL, LONGEST_LOOP, OFF_SCREEN, ROLE, UNTIL};
 use kalino_base::{keys, py};
 use kalino_models::api::{self, Header};
 use kalino_models::server::{OLLAMA, VLLM};
+use kalino_wire::frame::Frame;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -98,7 +100,7 @@ pub fn base_tool() -> Value {
 pub const GRID: &str = "Points are on the screenshot's 1000x1000 grid: x and y each from 0 to 999.";
 
 /// The tool's arguments that are strings (a value of theirs is never read as JSON).
-const STRINGS: [&str; 3] = ["action", "text", "status"];
+const STRINGS: [&str; 5] = ["action", "text", "status", UNTIL, ROLE];
 
 pub const CHANGED: &str = "Changed parts of the screen:";
 pub const WHOLE: &str = "The whole screen:";
@@ -121,17 +123,31 @@ fn part_arg() -> Value {
                                               one; `coordinate` is then in that part's own 1000x1000 coordinates."})
 }
 
+/// The arguments that name a control of the list beside the screenshot (brief's controls_text): a click's and a
+/// typing's by its number, a wait's by its label and role.
+fn control_args() -> [(&'static str, Value); 3] {
+    [(CONTROL, json!({"type": "integer", "description": format!(
+         "Optional for `action=left_click`, `action=right_click` and `action=double_click`: {CONTROL_TEXT}. Optional \
+          for `action=type`: {TYPE_CONTROL_TEXT}.")})),
+     (UNTIL, json!({"type": "string", "description": format!("Optional for `action=wait`: {UNTIL_TEXT}.")})),
+     (ROLE, json!({"type": "string", "description": format!("Optional for `action=wait`: {ROLE_TEXT}.")}))]
+}
+
 /// The computer_use tool; with delta frames a call may name the changed part its point lies in; the calls of our own
-/// (brief's own_tools) are actions of it like the others.
-pub fn tool(delta: bool, own: &[Tool]) -> Value {
+/// (brief's own_tools) are actions of it like the others; where the agent reads the front window's controls
+/// (`controls`), a click, a typing and a wait may name one (control_args).
+pub fn tool(delta: bool, own: &[Tool], controls: bool) -> Value {
     let mut t = base_tool();
-    if !(delta || !own.is_empty()) {
+    if !(delta || controls || !own.is_empty()) {
         return t;
     }
     let f = t["function"].as_object_mut().expect("the tool's function");
     let props = f["parameters"]["properties"].as_object_mut().expect("its properties");
     if delta {
         props.insert("part".into(), part_arg());
+    }
+    if controls {
+        props.extend(control_args().map(|(k, v)| (k.to_string(), v)));
     }
     for o in own {
         let a = props["action"].clone();
@@ -448,6 +464,12 @@ fn act(s: Step) -> Decision {
     Decision { kind: "act".into(), step: Some(s), ..Decision::default() }
 }
 
+/// Steps run in order as one action.
+fn seq(steps: &[Step], label: &str) -> Step {
+    step("seq", json!({"steps": steps.iter().map(|s| json!({"kind": s.kind, "args": s.args})).collect::<Vec<_>>()})
+         .as_object().cloned().unwrap_or_default(), label)
+}
+
 fn said(kind: &str, text: &str) -> Decision {
     Decision { kind: kind.into(), text: text.into(), ..Decision::default() }
 }
@@ -461,9 +483,11 @@ pub fn to_decision(line: &str, calls: &[Json], width: f64, height: f64, text: &s
         for c in calls {
             let d = decision_of(line, Some(c), width, height, "")?;
             if let (true, Some(s)) = (d.kind == "act", d.step) {
-                let zero = s.kind == "wait" && !s.args.get("seconds").is_some_and(py::truthy);
-                if !zero {
-                    steps.push(s);
+                for s in step_parts(&s.kind, &s.args) {         // a typing into a control: its click, then the typing
+                    let zero = s.0 == "wait" && !s.1.get("seconds").is_some_and(py::truthy);
+                    if !zero {
+                        steps.push(step(&s.0, s.1, ""));
+                    }
                 }
             }
         }
@@ -471,8 +495,7 @@ pub fn to_decision(line: &str, calls: &[Json], width: f64, height: f64, text: &s
     let d = match steps.len() {
         0 => decision_of(line, calls.first(), width, height, text)?,
         1 => act(steps.remove(0)),
-        _ => act(step("seq", json!({"steps": steps.iter().map(|s| json!({"kind": s.kind, "args": s.args}))
-                                    .collect::<Vec<_>>()}).as_object().cloned().unwrap_or_default(), line)),
+        _ => act(seq(&steps, line)),
     };
     let wrong = check_decision(&d);
     if !wrong.is_empty() {
@@ -528,7 +551,10 @@ fn decision_of(line: &str, call: Option<&Json>, width: f64, height: f64, text: &
         }
     };
     if let Some((button, count)) = click_of(&action) {
-        let mut args = point()?;
+        let mut args = match control_of(call) {
+            Some(n) => Json::from_iter([(CONTROL.to_string(), json!(n))]),
+            None => point()?,
+        };
         args.insert("button".into(), json!(button));
         args.insert("count".into(), json!(count));
         held(&mut args);
@@ -539,8 +565,14 @@ fn decision_of(line: &str, call: Option<&Json>, width: f64, height: f64, text: &
         "left_click_drag" => act(step("drag", point()?, label)),
         "left_mouse_down" => act(step("mouse_down", point()?, label)),
         "left_mouse_up" => act(step("mouse_up", point()?, label)),
-        "type" => act(step("type", call.get("text").map(|t| Json::from_iter([("text".to_string(), json!(py::str_of(t)))]))
-                                     .unwrap_or_default(), label)),
+        "type" => {
+            let text = call.get("text").map(py::str_of);
+            match (control_of(call), text) {        // into a control: its click, then the typing
+                (Some(n), text) => act(seq(&typed_into(&text.unwrap_or_default(), Some(n)), label)),
+                (None, text) => act(step("type", text.map(|t| Json::from_iter([("text".to_string(), json!(t))]))
+                                                 .unwrap_or_default(), label)),
+            }
+        }
         "key" | "key_down" | "key_up" => {
             let combo = keys_of(call.get("keys").unwrap_or(&json!([])));
             if action == "key" {
@@ -558,7 +590,7 @@ fn decision_of(line: &str, call: Option<&Json>, width: f64, height: f64, text: &
             held(&mut args);
             act(step("scroll", args, label))
         }
-        "wait" => act(step("wait", Json::from_iter([("seconds".to_string(), json!(wait_seconds(call.get("time"))))]), label)),
+        "wait" => act(step("wait", waited(call.get("time"), call.get(UNTIL), call.get(ROLE)), label)),
         "screenshot" => act(step("wait", Json::from_iter([("seconds".to_string(), json!(0.0))]), label)),
         "open_app" => act(Step { label: label.into(), ..open_app(call).unwrap_or(step("activate_app", Json::new(), "")) }),
         "stay_quiet" => said("say", ""),
@@ -979,8 +1011,14 @@ impl Shared {
         }
     }
 
+    /// The list of controls beside a screenshot ("" where the agent reads none).
+    fn listed_text(&self, observation: &Observation) -> String {
+        if self.s.machine.controls { controls_text(observation) } else { String::new() }
+    }
+
     fn tool(&self) -> Value {
-        tool(self.s.delta > 0.0 && self.s.delta_whole == 0, &own_tools(&self.s.machine, self.s.spoken))
+        tool(self.s.delta > 0.0 && self.s.delta_whole == 0, &own_tools(&self.s.machine, self.s.spoken),
+             self.s.machine.controls)
     }
 
     fn tools(&self, body: &mut Json) {
@@ -1154,8 +1192,8 @@ impl Shared {
 
     /// The whole conversation: what was sent before, word for word, then the new picture; `now` the words heard by
     /// then, against which a turn planned while they were still spoken goes back as its call alone (spoken_over).
-    fn messages(&self, st: &mut State, image: &Url, words: &[String], note: &str, parts: Option<&Vec<View>>, now: &Heard)
-                -> Vec<Value> {
+    fn messages(&self, st: &mut State, image: &Url, list: &str, words: &[String], note: &str, parts: Option<&Vec<View>>,
+                now: &Heard) -> Vec<Value> {
         st.folded = self.fold(st, self.images(parts));
         let today = st.today.clone();
         let mut msgs = vec![json!({"role": "system", "content": [{"type": "text", "text": self.system(&today)}]})];
@@ -1169,11 +1207,14 @@ impl Shared {
         }
         let n = st.turns.len();
         for i in st.dropped..images.len() {
-            let picture = if i + 1 <= st.folded {
+            let mut picture = if i + 1 <= st.folded {
                 vec![json!({"type": "text", "text": COLLAPSED})]
             } else {
                 self.shown(st, &images[i], shown[i].as_ref(), firsts[i])
             };
+            if i == n && !list.is_empty() {              // the controls listed beside the new picture alone
+                picture.push(json!({"type": "text", "text": format!("\n{list}")}));
+            }
             if i == st.dropped {
                 let said_: String = words[1..=i.min(words.len() - 1)].iter().filter(|w| !w.is_empty()).cloned()
                     .collect::<Vec<_>>().join("\n");
@@ -1508,6 +1549,9 @@ impl Shared {
     fn step(self: &Arc<Self>, req: &Plan) -> Result<Decision, Failed> {
         let partial = req.partial;
         let now = Heard::of(req);
+        // the controls listed beside the screenshot, whose numbers the reply's steps are read by
+        let listed = if self.s.machine.controls { controls(&req.observation) } else { vec![] };
+        let list = self.listed_text(&req.observation);
         self.mark("picture");
         let image: Url = data_url(&req.observation).map_err(Failed::Picture)?.into();
         let glanced = glance(&image).ok();
@@ -1534,7 +1578,7 @@ impl Shared {
             period_ = p;
             self.hush(&mut st, p * rounds);
             (parts, canvas) = self.parts(&st, pixels);
-            messages = self.messages(&mut st, &image, &words, &told, parts.as_ref(), &now);
+            messages = self.messages(&mut st, &image, &list, &words, &told, parts.as_ref(), &now);
             st.latest = if parts.is_none() { image.clone() } else { Url::default() };
             shown = st.turns.iter().filter_map(|t| t.parts.clone()).flatten().chain(parts.clone().unwrap_or_default())
                 .collect::<Vec<View>>();
@@ -1553,7 +1597,7 @@ impl Shared {
                     // Laid out again from the turns as they are now: a reply accepted meanwhile has a turn, and words,
                     // of its own.
                     let words = self.layout(&st, Some(&now));
-                    messages = self.messages(&mut st, &image, &words, &told, parts.as_ref(), &now);
+                    messages = self.messages(&mut st, &image, &list, &words, &told, parts.as_ref(), &now);
                 }
                 self.post(&messages, &req.request, think, true, 0.0)?
             }
@@ -1583,8 +1627,9 @@ impl Shared {
         self.lock().calls.push(c);
         let s = &req.observation.screen;
         let d = to_decision(&line, &on_screen(calls.clone(), &shown), s.width.f(), s.height.f(), &words_of(&got.text))?;
+        let d = Decision { step: d.step.map(|s| found_controls(s, &listed)), ..d };
         let mut st = self.lock();
-        if !st.cancelled.has(&req.request) && !only_waits(req, &d) {
+        if !st.cancelled.has(&req.request) {
             let turn = Turn { image, reply: got.text, reasoning: got.reasoning, words: now, seen: req.history.len(),
                               called: !calls.is_empty(), ended: d.kind != "act", parts, glance: glanced,
                               ..Turn::default() };
@@ -1649,7 +1694,7 @@ impl Shared {
         let mut words = self.layout(st, None);
         words.push(String::new());
         let now = st.heard.clone();
-        let messages = self.messages(st, &image, &words, "", None, &now);
+        let messages = self.messages(st, &image, "", &words, "", None, &now);
         let reply = messages.iter().rposition(|m| m["role"] == "assistant")?;
         messages[..reply].iter().any(pictured).then(|| warm_cut(&messages[..reply], true))
     }
@@ -1763,7 +1808,7 @@ impl Planner for VLMPlanner {
             let run = me.run(&st);
             let (p, rounds) = if me.came_back(&st, glanced.as_ref()) { period(&run) } else { (0, 0) };
             me.hush(&mut st, p * rounds);
-            me.messages(&mut st, &image, &words, &note, None, &now)
+            me.messages(&mut st, &image, &me.listed_text(&req.observation), &words, &note, None, &now)
         };
         me.read_in(messages);
         Ok(true)
@@ -1863,7 +1908,7 @@ impl Planner for VLMPlanner {
             let mut said_ = h.said.clone();
             said_.pop();
             said_.push(words.into());
-            let now = Heard { first: h.first, said: said_, partial: false };
+            let now = Heard { first: h.first, said: said_, partial: false, held: false };
             let key = (now.clone(), st.turns.len(), image.clone());
             if st.warmed.as_ref() == Some(&key) {
                 return false;
@@ -1874,7 +1919,7 @@ impl Planner for VLMPlanner {
             }
             let mut layout = words_now[..words_now.len() - 1].to_vec();
             layout.push(String::new());
-            let m = warm_cut(&me.messages(&mut st, &image, &layout, "", None, &now), !image.is_empty());
+            let m = warm_cut(&me.messages(&mut st, &image, "", &layout, "", None, &now), !image.is_empty());
             st.warmed = Some(key);
             m
         };
@@ -1907,7 +1952,3 @@ impl Planner for VLMPlanner {
         true
     }
 }
-
-#[cfg(test)]
-#[path = "../../../tests/rust/planner/vlm.rs"]
-pub(crate) mod tests;

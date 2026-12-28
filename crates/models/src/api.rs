@@ -1459,7 +1459,3 @@ impl Stream {
         self.answer.status
     }
 }
-
-#[cfg(test)]
-#[path = "../../../tests/rust/models/api.rs"]
-pub(crate) mod tests;

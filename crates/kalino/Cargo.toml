@@ -13,6 +13,7 @@ name = "kalino"
 path = "src/main.rs"
 
 [dependencies]
+kalino-wire = { path = "../wire" }
 kalino-base = { path = "../base" }
 kalino-models = { path = "../models" }
 kalino-desktop = { path = "../desktop" }

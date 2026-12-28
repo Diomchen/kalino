@@ -7,6 +7,12 @@ use std::env;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+/// The folder of this program, where what goes with it is looked for: that of the program's own file, a link it was
+/// started by followed (kalino_wire::folder::program).
+pub fn program_folder() -> PathBuf {
+    kalino_wire::folder::program().parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
 /// What goes with the program in an environment it is installed in (the wheel's data): its share/kalino.
 pub fn shared(environment: &Path) -> PathBuf {
     environment.join("share").join("kalino")
@@ -21,8 +27,8 @@ pub fn find(name: &str, folder: &Path, tool: Option<&Path>) -> PathBuf {
     std::iter::once(beside.clone()).chain(elsewhere).find(|p| p.is_file()).unwrap_or(beside)
 }
 
-/// The environment uv keeps kalino in as a tool on Windows, as uv's storage reference says: in UV_TOOL_DIR, else in the
-/// tools of uv's data folder, %APPDATA%\uv\data. None when neither is set.
+/// The environment uv keeps kalino in as a tool on Windows, as uv's storage reference says: in UV_TOOL_DIR, else in
+/// uv/tools of XDG_DATA_HOME, else in the tools of uv's data folder, %APPDATA%\uv\data. None when none is set.
 pub fn uv_tool() -> Option<PathBuf> {
     uv_tool_in(&|name| env::var_os(name))
 }
@@ -30,6 +36,7 @@ pub fn uv_tool() -> Option<PathBuf> {
 /// uv_tool, by the environment's variables as `var` gives them.
 fn uv_tool_in(var: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let var = |name: &str| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let tools = var("UV_TOOL_DIR").or_else(|| var("APPDATA").map(|a| a.join("uv").join("data").join("tools")))?;
+    let tools = var("UV_TOOL_DIR").or_else(|| var("XDG_DATA_HOME").map(|x| x.join("uv").join("tools")))
+        .or_else(|| var("APPDATA").map(|a| a.join("uv").join("data").join("tools")))?;
     Some(tools.join("kalino"))
 }

@@ -1,6 +1,6 @@
 //! The model's part of the agent's menu, drawn from what the core says about its providers (POST /show
 //! {"providers"}): the model in use, the ChatGPT account and the last word on what happened; then picking a model,
-//! and the ways to connect one (a sign-in, an API with a key, a server of one's own), each with "Use this" and its
+//! and the ways to connect one (a sign-in, an API with a key, a server of one's own), each with "Use" and its
 //! settings. What the user picks or types goes to the core through the inbox; a secret typed goes there once and is
 //! never shown again (the core says only whether one is set). The core alone knows which providers there are and
 //! what each needs. The same menu as the Mac's (client/mac/Sources/KalinoMac/ModelMenu.swift); here it is only
@@ -58,7 +58,7 @@ fn event(v: Value) -> Json {
 /// The first line about the model: the one in use, or that no core has said.
 pub fn line(status: &Json) -> String {
     match status.get("name").and_then(Value::as_str).unwrap_or("") {
-        "" => lang::tr("Model: the core is not connected yet", &[]),
+        "" => lang::tr("Model: not connected", &[]),
         name => lang::tr("Model: {name}", &[("name", name)]),
     }
 }
@@ -73,7 +73,7 @@ pub fn entries(status: &Json) -> Vec<Entry> {
         out.push(Entry::Text { text: lang::tr("Signed in to ChatGPT as {email}", &[("email", s(&account, "email"))]),
                                tone: "ok".into() });
     } else if flag(&account, "waiting") {
-        out.push(Entry::Text { text: lang::tr("Waiting for you to sign in in the browser…", &[]), tone: "wait".into() });
+        out.push(Entry::Text { text: lang::tr("Waiting for sign-in…", &[]), tone: "wait".into() });
     }
     if !s(&st, "note").is_empty() {
         out.push(Entry::Text { text: s(&st, "note").into(), tone: s(&st, "tone").into() });
@@ -81,7 +81,7 @@ pub fn entries(status: &Json) -> Vec<Entry> {
     if st.get("groups").and_then(Value::as_array).is_none() {
         return out;
     }
-    out.push(Entry::Sub { title: lang::tr("Pick a model", &[]), checked: false, entries: pick(&st) });
+    out.push(Entry::Sub { title: lang::tr("Model", &[]), checked: false, entries: pick(&st) });
     let mut connect = Vec::new();
     for g in list(&st, "groups") {
         connect.push(Entry::Header(s(g, "title").into()));
@@ -98,6 +98,21 @@ pub fn entries(status: &Json) -> Vec<Entry> {
     }
     out.push(Entry::Sub { title: lang::tr("Connect a model", &[]), checked: false, entries: connect });
     out
+}
+
+/// Kalino updated from the menu as kalino update does it, where the core says it can (its status's "update"): a choice
+/// that has the core update it, naming the newer version once one is out; while an update is under way, a line saying
+/// so. Nothing from a core that does not say.
+pub fn update(status: &Json) -> Vec<Entry> {
+    let Some(u) = status.get("update") else { return Vec::new() };
+    if flag(u, "busy") {
+        return vec![Entry::Text { text: lang::tr("Updating…", &[]), tone: "wait".into() }];
+    }
+    let title = match s(u, "version") {
+        "" => lang::tr("Check for updates", &[]),
+        version => lang::tr("Update to {version}", &[("version", version)]),
+    };
+    vec![Entry::Item { title, checked: false, act: Some(Act::Post(event(json!({"kind": "update"})))) }]
 }
 
 /// Pick a model: those the core lists (the provider in use, then the ChatGPT plan's once signed in), each under its
@@ -118,7 +133,7 @@ fn pick(st: &Value) -> Vec<Entry> {
         });
     }
     if out.is_empty() {
-        out.push(Entry::Item { title: lang::tr("Sign in or add an API key first; the models show here", &[]),
+        out.push(Entry::Item { title: lang::tr("No models available", &[]),
                                checked: false, act: None });
     }
     out
@@ -139,7 +154,7 @@ fn provider(b: &Value) -> Vec<Entry> {
     } else {
         Act::Post(event(json!({"kind": "use", "provider": id, "set": {}})))
     };
-    let first = if needs_login && !s(b, "login").is_empty() { s(b, "login").to_string() } else { lang::tr("Use this", &[]) };
+    let first = if needs_login && !s(b, "login").is_empty() { s(b, "login").to_string() } else { lang::tr("Use", &[]) };
     let mut out = vec![Entry::Item { title: first, checked: false, act: Some(use_it) }, Entry::Separator];
     for f in fields {
         let name = s(f, "name");
@@ -186,7 +201,7 @@ pub fn question(provider_title: &str, field: &Json) -> Question {
     let secret = flag(&f, "secret");
     let kept = lang::tr("Kept on this computer only, readable by you alone.", &[]);
     Question {
-        heading: format!("{provider_title}{}{}", lang::tr(": ", &[]), s(&f, "title")),
+        heading: lang::joined(&[provider_title, s(&f, "title")]),
         secret,
         note: if !secret { String::new() } else if flag(&f, "set") {
             format!("{kept} {}", lang::tr("Already set; a new one replaces it", &[]))

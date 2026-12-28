@@ -6,8 +6,8 @@
 //! opened anew. No proxy is asked: one the user's environment names is for the rest of the network, and an agent is
 //! here or at this end of a tunnel.
 
-use kalino_agent_core::wire::Json;
 use kalino_base::exceptions::Exception;
+use kalino_wire::wire::{Json, HEAD_MOST};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt;
@@ -20,8 +20,6 @@ use std::time::{Duration, Instant};
 pub const IDLE: Duration = Duration::from_secs(10);
 /// Connections kept at rest at most: calls at once beyond these open one each, closed once they are answered.
 pub const KEPT: usize = 4;
-/// The most bytes a status line and its headers may take.
-const HEAD_MOST: usize = 64 * 1024;
 /// What a head past HEAD_MOST is called (http.client's LineTooLong).
 const TOO_LONG: &str = "headers too long";
 

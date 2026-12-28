@@ -10,6 +10,7 @@ let package = Package(
     platforms: [.macOS("15.0")],
     products: [
         .executable(name: "kalino-agent", targets: ["kalino-agent"]),
+        .executable(name: "kalino-bundle", targets: ["kalino-bundle"]),     // builds Kalino.app for a release
         .library(name: "KalinoCore", targets: ["KalinoCore"]),
     ],
     dependencies: [
@@ -23,5 +24,6 @@ let package = Package(
             .product(name: "libwebp", package: "libwebp-Xcode", condition: .when(platforms: [.macOS])),
         ]),
         .executableTarget(name: "kalino-agent", dependencies: ["KalinoCore", "KalinoMac"]),
+        .executableTarget(name: "kalino-bundle", dependencies: ["KalinoCore", "KalinoMac"]),
     ]
 )

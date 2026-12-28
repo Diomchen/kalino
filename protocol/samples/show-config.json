@@ -1,0 +1,97 @@
+{
+ "config": [
+  {
+   "name": "lang",
+   "title": "Language",
+   "group": "general",
+   "kind": "choice",
+   "value": "system",
+   "default": "system",
+   "choices": [
+    "system",
+    "en",
+    "zh"
+   ],
+   "labels": [
+    "Follow the system",
+    "English",
+    "Chinese"
+   ]
+  },
+  {
+   "name": "records",
+   "title": "Data location",
+   "group": "records",
+   "kind": "folder",
+   "value": "/home/u/Records",
+   "default": "/home/u/Records"
+  },
+  {
+   "name": "listen_key",
+   "title": "Shortcut",
+   "group": "voice",
+   "kind": "keys",
+   "value": [
+    54
+   ],
+   "default": [
+    54
+   ]
+  },
+  {
+   "name": "always_listen",
+   "title": "Always listen",
+   "group": "voice",
+   "kind": "switch",
+   "value": true,
+   "default": true
+  },
+  {
+   "name": "fast",
+   "title": "Fast mode",
+   "group": "model",
+   "kind": "switch",
+   "value": false,
+   "default": false
+  },
+  {
+   "name": "effort",
+   "title": "Thinking level",
+   "group": "model",
+   "kind": "choice",
+   "value": "low",
+   "default": "low",
+   "choices": [
+    "xhigh",
+    "medium",
+    "low"
+   ],
+   "labels": [
+    "High",
+    "Medium",
+    "Low"
+   ]
+  },
+  {
+   "name": "steps",
+   "title": "Max steps per reply",
+   "group": "model",
+   "kind": "choice",
+   "value": "30",
+   "default": "30",
+   "choices": [
+    "10",
+    "15",
+    "30",
+    "50"
+   ],
+   "labels": [
+    "10",
+    "15",
+    "30",
+    "50"
+   ]
+  }
+ ],
+ "language": "en"
+}

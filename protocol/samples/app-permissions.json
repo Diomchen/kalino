@@ -1,0 +1,10 @@
+{
+ "host": {
+  "permissions": {
+   "missing": [
+    "screen",
+    "input"
+   ]
+  }
+ }
+}

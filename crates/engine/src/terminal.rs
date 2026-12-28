@@ -604,8 +604,6 @@ impl Terminal {
         if s.closed {
             return None;
         }
-        #[cfg(test)]
-        tests::between();
         match change() {
             Some(back) => {
                 s.back = Some(back);
@@ -769,12 +767,17 @@ impl Conversation {
     }
 
     fn bottom(&self, t: &Talk) {
-        let shown = if t.words.is_empty() { t.now.clone() } else { tr("You: {text}", &[("text", &t.words)]) };
+        let shown = if t.words.is_empty() { t.now.clone() } else { yours(&t.words) };
         if !shown.is_empty() || self.terminal.drawn() {
             let line = if shown.is_empty() { String::new() } else { format!("{INDENT}{}", controls_out(&shown)) };
             self.terminal.passing(&line, t.words.is_empty());
         }
     }
+}
+
+/// The user's words in the conversation, as theirs.
+fn yours(text: &str) -> String {
+    tr("You: {text}", &[("text", text)])
 }
 
 impl View for Conversation {
@@ -783,7 +786,7 @@ impl View for Conversation {
         let mut t = self.talk();
         t.words = if final_ { String::new() } else { text.to_string() };
         if final_ && !text.is_empty() {
-            self.stays(&mut t, &tr("You: {text}", &[("text", text)]), "", "");
+            self.stays(&mut t, &yours(text), "", "");
         } else {
             self.bottom(&t);
         }

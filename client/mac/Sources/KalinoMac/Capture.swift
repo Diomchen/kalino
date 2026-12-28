@@ -69,7 +69,10 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
         Task {
-            try? await previous?.stopCapture()
+            if let previous {
+                Recordings.remove(previous)
+                try? await previous.stopCapture()
+            }
             await start()
             lock.withLock { starting = false }
         }
@@ -95,6 +98,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             let s = SCStream(filter: filter, configuration: config, delegate: self)
             try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
             try await s.startCapture()
+            Recordings.add(s)                            // stopped before the agent ends
             lock.withLock {
                 stream = s
                 shown = Display(id: display.displayID, width: display.width, height: display.height)

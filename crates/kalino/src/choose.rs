@@ -7,22 +7,51 @@
 
 use crate::args::python_float;
 use crate::prompt::{ask, ask_hidden, done, note, pick, say, shell_lines, under_way, Choice};
-use crate::providers::{api_names, base_url_wrong, catalog, define, defined, env_key, keep, kept, listed, provider,
+use crate::providers::{api_names, base_url_wrong, catalog, define, defined, env_key, keep, kept, listed, offered, provider,
                        providers_file,
                        saved, signed_in, use_of, value, wrong, Cfg, Listed, SettingsError, GROUPS, OTHER, PAID,
                        RESERVED};
 use crate::screen;
 use kalino_base::lang::tr;
 use kalino_base::lexicon::{sign_in_failed_line, unpriced_line};
-use kalino_base::{json, places};
+use kalino_base::places;
 use kalino_engine::terminal::INDENT;
 use kalino_models::api::split;
 use kalino_models::chatgpt::{self, SignIn};
 use kalino_models::server::{gpus, local_models, ranked, servings, DEFAULT_URLS, SERVER_NAMES};
-use kalino_models::spend::{priced, priced_like, user_prices};
+use kalino_models::spend::{keep_prices, priced, user_prices};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 use std::time::Instant;
+
+/// What the user sees while a provider is asked for its models.
+fn asking_line(provider: &str) -> String {
+    tr("Asking {provider} which models it has", &[("provider", provider)])
+}
+
+/// What the user hears where a provider did not list its models.
+fn unlisted_line(provider: &str, error: &str) -> String {
+    tr("{provider} did not list its models: {error}", &[("provider", provider), ("error", error)])
+}
+
+/// The question over a list of models to pick from.
+fn select_line() -> String {
+    tr("Select a model:", &[])
+}
+
+/// Whether a ChatGPT sign-in's grant lets Kalino use the plan, and what is said where it does not.
+pub fn plan_granted(grant: &Map<String, Value>) -> bool {
+    grant.get("scopes").and_then(Value::as_array).is_some_and(|s| s.iter().any(|x| x.as_str() == Some(chatgpt::PLAN_SCOPE)))
+}
+
+pub fn no_plan_line() -> String {
+    tr("No ChatGPT plan on this account", &[])
+}
+
+/// Who is signed in to the ChatGPT plan, by their email.
+pub fn signed_in_line(email: &str) -> String {
+    tr("Signed in as {email}", &[("email", email)])
+}
 
 /// What a choice comes to: the provider and its settings; None when the user leaves.
 pub type Chosen = Result<Option<(String, Cfg)>, SettingsError>;
@@ -60,7 +89,7 @@ pub fn ask_key(prompt: &str, optional: bool) -> String {
     loop {
         let about = if optional { tr("{kept}; Enter for none", &[("kept", &kept_here)]) } else { kept_here.clone() };
         let typed = ask_hidden(prompt, &about);
-        let stray = wrong("", "key", &typed);
+        let stray = wrong("key", &typed);
         if stray.is_empty() {
             return typed;
         }
@@ -159,7 +188,7 @@ pub fn api(kind: &str, model: &str, ask_here: bool, again: bool) -> Chosen {
     } else if again && !ask_here {
         let typed = screen::read_all().trim().to_string();
         if !typed.is_empty() {
-            let stray = wrong(kind, "key", &typed);
+            let stray = wrong("key", &typed);
             if !stray.is_empty() {
                 say(&stray);
                 return Ok(None);
@@ -184,8 +213,8 @@ pub fn api(kind: &str, model: &str, ask_here: bool, again: bool) -> Chosen {
         cfg.insert("model".into(), json!(got));
     }
     let model = value(&cfg, "model");
-    if ask_here && PAID.contains(&kind) && !model.is_empty() && !priced(&model) && !keep_prices(&model) {
-        return Ok(None);
+    if ask_here && PAID.contains(&kind) && !model.is_empty() && !priced(&model) {
+        ask_prices(&model);
     }
     Ok(Some((kind.to_string(), cfg)))
 }
@@ -206,10 +235,10 @@ fn price_of(prompt: &str, model: &str) -> Option<f64> {
     }
 }
 
-/// A paid API's model Kalino has no prices for: ask the user its input and output price per million tokens, keep them
-/// in the price file (the other entries there stay) and go on with the model. When the user gives up (nothing typed),
-/// or the file cannot be written, the refusal is said and nothing is changed.
-pub fn keep_prices(model: &str) -> bool {
+/// A paid API's model Kalino has no prices for: ask the user its input and output price per million tokens and keep
+/// them in the price file (the other entries there stay). When the user gives up (nothing typed), or the file cannot
+/// be written, they hear that its spending is counted at the highest prices; the model is used either way.
+fn ask_prices(model: &str) {
     for problem in user_prices().1 {
         say(&problem);
     }
@@ -221,59 +250,31 @@ pub fn keep_prices(model: &str) -> bool {
         }
     }
     if prices.len() < 2 {
-        say(&unpriced_line(model, &priced_like(model)));
-        return false;
+        say(&unpriced_line(model));
+        return;
     }
-    let path = places::prices_file();
-    let file = path.display().to_string();
-    let kept_here = (|| -> Result<(), String> {
-        let mut have = match std::fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str::<Value>(&text).map_err(|e| e.to_string())?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Object(Map::new()),
-            Err(e) => return Err(e.to_string()),
-        };
-        let Some(entries) = have.as_object_mut() else {
-            return Err(tr("{file} should hold an object of model names with their prices", &[("file", &file)]));
-        };
-        entries.insert(model.to_string(), json!({"input": prices[0], "output": prices[1]}));
-        if let Some(folder) = path.parent() {
-            std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    let file = places::prices_file().display().to_string();
+    match keep_prices(model, prices[0], prices[1]) {
+        Ok(()) => say(&tr("Prices of {model} kept in {file}", &[("model", model), ("file", &file)])),
+        Err(error) => {
+            say(&tr("Cannot keep the prices in {file}: {error}", &[("file", &file), ("error", &error)]));
+            say(&unpriced_line(model));
         }
-        let text = json::dumps(&have, json::Style { indent: Some(2), ascii: true }) + "\n";
-        std::fs::write(&path, text).map_err(|e| e.to_string())
-    })();
-    if let Err(error) = kept_here {          // a file that is not JSON is not overwritten
-        say(&tr("Cannot keep the prices in {file}: {error}", &[("file", &file), ("error", &error)]));
-        say(&unpriced_line(model, &priced_like(model)));
-        return false;
     }
-    say(&tr("Prices of {model} kept in {file}", &[("model", model), ("file", &file)]));
-    true
 }
 
-/// One of the models an API serves with its key, the user's pick (of a built-in one, those Kalino has prices for, or
-/// another typed, whose prices are asked next; of one the user defined, any, or the name typed when it lists none);
-/// empty when none is picked.
+/// One of the models an API serves with its key, the user's pick (of a built-in paid API, those it offers; the name
+/// typed when it lists none; nothing when a built-in paid API does not take its key); empty when none is picked.
 fn listed_model(kind: &str, cfg: &Cfg) -> Result<String, SettingsError> {
     let title = title_of(kind)?;
-    let got = asked(kind, cfg, &tr("Asking {provider} which models it has", &[("provider", &title)]));
+    let got = asked(kind, cfg, &asking_line(&title));
     if !got.why.is_empty() {              // a key it does not take, no network: said (and typed, for one defined)
-        say(&tr("{provider} did not list its models: {error}", &[("provider", &title), ("error", &got.why)]));
+        say(&unlisted_line(&title, &got.why));
         if PAID.contains(&kind) {
             return Ok(String::new());
         }
     }
-    if PAID.contains(&kind) {
-        let names: Vec<String> = got.models.into_iter().filter(|m| priced(m)).collect();
-        if names.is_empty() {
-            say(&tr("{provider} lists no model Kalino has prices for", &[("provider", &title)]));
-            return Ok(model_of(&[], 0));
-        }
-        let other = tr("Another model, with prices you give", &[]);
-        let picked = model_of(&[names, vec![other.clone()]].concat(), 0);
-        return Ok(if picked == other { model_of(&[], 0) } else { picked });
-    }
-    Ok(model_of(&got.models, 0))
+    Ok(model_of(&if PAID.contains(&kind) { offered(got.models) } else { got.models }, 0))
 }
 
 /// The model the user picks of these (starting at `at`): from the list when it fits on the screen; else (an API that
@@ -286,7 +287,7 @@ pub fn model_of(names: &[String], at: usize) -> String {
     }
     if names.len() + 6 <= screen::rows() {      // the question's rows all on the screen
         let options: Vec<Choice> = names.iter().map(|n| Choice::from(n.clone())).collect();
-        return pick(&tr("Select a model:", &[]), &options, at).map(|i| names[i].clone()).unwrap_or_default();
+        return pick(&select_line(), &options, at).map(|i| names[i].clone()).unwrap_or_default();
     }
     say("");
     let some: Vec<&str> = names.iter().take(5).map(String::as_str).collect();
@@ -339,11 +340,9 @@ pub fn plan_sign_in(store: &Path, port: u16, open_browser: bool) -> bool {
     let field = |k: &str| grant.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let who = if field("email").is_empty() { field("sub") } else { field("email") };
     let at = store.display().to_string();
-    say(&tr("{signed}, kept in {store}", &[("signed", &tr("Signed in as {email}", &[("email", &who)])), ("store", &at)]));
-    let scoped = grant.get("scopes").and_then(Value::as_array).is_some_and(|s| s.iter().any(|x| x.as_str() == Some(chatgpt::PLAN_SCOPE)));
-    if !scoped {
-        say(&tr("This sign-in did not allow this app to use the ChatGPT plan (it takes Plus or Pro, and agreeing on the \
-                 consent page)", &[]));
+    say(&tr("{signed}, kept in {store}", &[("signed", &signed_in_line(&who)), ("store", &at)]));
+    if !plan_granted(&grant) {
+        say(&no_plan_line());
         return false;
     }
     true
@@ -394,7 +393,7 @@ pub fn plan(kind: &str, model: &str, port: u16, open_browser: bool, ask_here: bo
         return Ok(Some((kind.to_string(), Map::from_iter([("model".to_string(), json!(chosen))]))));
     }
     let options: Vec<Choice> = names.iter().map(|n| Choice::from(n.clone())).collect();
-    Ok(pick(&tr("Select a model:", &[]), &options, at.unwrap_or(0))
+    Ok(pick(&select_line(), &options, at.unwrap_or(0))
         .map(|i| (kind.to_string(), Map::from_iter([("model".to_string(), json!(names[i]))]))))
 }
 
@@ -519,7 +518,7 @@ fn typed_server() -> Option<Found> {
         }
         let url = address(&typed);
         let key = ask_hidden(&tr("Its key: ", &[]), &tr("Only if it asks for one; not shown as you type, Enter for none", &[]));
-        let stray = wrong("server", "key", &key);
+        let stray = wrong("key", &key);
         if !stray.is_empty() {
             say(&stray);
             continue;
@@ -567,12 +566,13 @@ pub fn needs(kind: &str, cfg: &Cfg, missing: &[String]) -> Result<String, Settin
         format!("kalino login {kind}{}{}", if missing.iter().any(|m| m == "cap") { " --cap 5" } else { "" },
                 if missing.iter().any(|m| m == "model") { " --model <name>" } else { "" })
     };
-    let said: Vec<String> = missing.iter().map(|f| wrong(kind, f, &value(cfg, f))).filter(|w| !w.is_empty()).collect();
+    let said: Vec<String> = missing.iter().map(|f| wrong(f, &value(cfg, f))).filter(|w| !w.is_empty()).collect();
     if let Some(first) = said.first() {
         return Ok(format!("{first} ({how})"));
     }
     let fields: Vec<String> = b.fields.iter().filter(|f| missing.iter().any(|m| m == f.name)).map(|f| tr(f.title, &[])).collect();
-    Ok(tr("{provider} still needs: {fields}; {how}", &[("provider", &title), ("fields", &fields.join(&tr(", ", &[]))), ("how", &how)]))
+    Ok(tr("{provider} still needs: {fields}; {how}", &[("provider", &title), ("fields", &kalino_base::lang::listed(&fields)),
+                                                       ("how", &how)]))
 }
 
 /// The command that makes a model named on the command line the one kalino starts with: a server is given there anew,
@@ -644,9 +644,9 @@ pub fn add_api() -> Chosen {
     };
     let key = ask_key(&tr("API key: ", &[]), true);
     let cfg = Map::from_iter([("url".to_string(), json!(url)), ("key".to_string(), json!(key))]);
-    let got = asked("", &cfg, &tr("Asking {provider} which models it has", &[("provider", &url)]));
+    let got = asked("", &cfg, &asking_line(&url));
     if !got.why.is_empty() {          // an API without a model list, a key it does not take: said, and typed
-        say(&tr("{provider} did not list its models: {error}", &[("provider", &url), ("error", &got.why)]));
+        say(&unlisted_line(&url, &got.why));
     }
     let model = model_of(&got.models, 0);
     if model.is_empty() {

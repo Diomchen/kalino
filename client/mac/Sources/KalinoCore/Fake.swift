@@ -11,6 +11,7 @@ public final class FakeDesktop: Desktop {
     private let lock = NSLock()
     private var pixels: [UInt8]
     private var focused = 1
+    private let named = Refs<Int>(hash: { $0 }, same: { $0 == $1 })     // the stand-in controls' refs
     private var caret = 0
     public private(set) var performed: [Action] = []
     public private(set) var shown: [[String: Any]] = []
@@ -57,6 +58,9 @@ public final class FakeDesktop: Desktop {
     public var during: ((Action) -> Void)?        // what happens meanwhile, as each action runs (tests)
 
     public func perform(_ a: Action) throws {
+        if !a.target.isEmpty, ["click", "type"].contains(a.kind), named.node(a.target) == nil {
+            throw Controls.stale(a.target)       // a ref no reading knows: nothing is done
+        }
         lock.lock()
         performed.append(a)
         lock.unlock()
@@ -87,8 +91,8 @@ public final class FakeDesktop: Desktop {
             lock.unlock()
             draw(x: 0, y: 0, w: width, h: 20, grey: 60 + UInt8(i) * 40)
         case "press", "select", "set_value":
-            guard a.target.hasPrefix("e") else {
-                throw AgentError.unable("no element \(a.target) in the last observation")
+            guard named.node(a.target) != nil else {
+                throw Controls.stale(a.target)
             }
             draw(x: 300, y: 200, w: 40, h: 40, grey: 180)
         default:
@@ -123,13 +127,19 @@ public final class FakeDesktop: Desktop {
         return (String(format: "0x%08x", focused), focused == 1 ? "Finder" : "Preview")
     }
 
-    public func elements() -> [[String: Any]] {
-        [["ref": "e1", "role": "AXButton", "label": "Open", "value": "", "actions": ["AXPress"], "selected": false,
-          "frame": ["x": 300, "y": 200, "w": 40, "h": 20]]]
+    /// The stand-in window's controls, as a Mac's tree holds them.
+    static let standing: [[String: Any]] = [["role": "AXButton", "label": "Open", "value": "", "selected": false,
+                                              "frame": ["x": 300, "y": 200, "w": 40, "h": 20]]]
+
+    /// Read as a Mac reads them (Controls.read), from the stand-in tree near reads too, each named by its ref.
+    public func elements() -> [String: Any] {
+        let screen = CGRect(x: 0, y: 0, width: width, height: height)
+        return Controls.answer(Controls.read(roots: [-1], screen: screen, start: monotonic()) { standIn($0) },
+                               refs: named)
     }
 
     public func controls(x: Double, y: Double) -> [[String]] {
-        elements().compactMap { e in
+        FakeDesktop.standing.compactMap { e in
             guard let r = FakeDesktop.rect(e), r.x0 <= x, x < r.x1, r.y0 <= y, y < r.y1 else {
                 return nil
             }
@@ -137,26 +147,32 @@ public final class FakeDesktop: Desktop {
         } + [["AXWindow", focus().app]]
     }
 
-    /// Read as a Mac reads it (Nearby.read), from a stand-in tree: the front window, its title left out, holding the
-    /// controls elements() lists.
+    /// Read as a Mac reads it (Nearby.read), from the stand-in tree.
     public func near(_ ask: NearAsk) -> Nearby {
         let start = monotonic()
         let screen = CGRect(x: 0, y: 0, width: width, height: height)
         guard let area = ask.area(on: screen) else {
             return Nearby()
         }
-        let controls = elements(), front = windows()[0]
+        return Nearby.read(from: [-1], in: area, screen: screen, limit: ask.limit, budget: ask.budget, start: start) {
+            standIn($0)
+        }
+    }
+
+    /// The stand-in tree, its nodes by number: the front window (-1), its title left out, holding the controls
+    /// `standing` lists.
+    private func standIn(_ i: Int) -> Nearby.Element<Int>? {
         let box = { (f: [String: Any]) in
-            CGRect(x: f["x"] as? Int ?? 0, y: f["y"] as? Int ?? 0, width: f["w"] as? Int ?? 0, height: f["h"] as? Int ?? 0)
+            CGRect(x: f["x"] as? Int ?? 0, y: f["y"] as? Int ?? 0, width: f["w"] as? Int ?? 0,
+                   height: f["h"] as? Int ?? 0)
         }
-        return Nearby.read(from: [-1], in: area, screen: screen, limit: ask.limit, budget: ask.budget, start: start) { i in
-            guard i >= 0 else {
-                return Nearby.Element(role: "AXWindow", frame: box(front), children: Array(controls.indices))
-            }
-            let e = controls[i]
-            return Nearby.Element(role: e["role"] as? String ?? "", label: e["label"] as? String ?? "",
-                                  value: e["value"] as? String ?? "", frame: box(e["frame"] as? [String: Any] ?? [:]))
+        guard i >= 0 else {
+            return Nearby.Element(role: "AXWindow", frame: box(windows()[0]),
+                                  children: Array(FakeDesktop.standing.indices))
         }
+        let e = FakeDesktop.standing[i]
+        return Nearby.Element(role: e["role"] as? String ?? "", label: e["label"] as? String ?? "",
+                              value: e["value"] as? String ?? "", frame: box(e["frame"] as? [String: Any] ?? [:]))
     }
 
     /// A control's frame, from its {"x", "y", "w", "h"}.

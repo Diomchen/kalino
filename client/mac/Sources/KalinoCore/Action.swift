@@ -1,7 +1,7 @@
 import Foundation
 
 /// One action as the host sends it: {"kind": ..., "target": ..., "args": {...}}, the fields of the core's Action
-/// that say what to do (crates/agent/src/action.rs defines the kinds and their args). Geometry is in global
+/// that say what to do (crates/wire/src/action.rs defines the kinds and their args). Geometry is in global
 /// screen points with a top-left origin.
 public struct Action {
     public let kind: String
@@ -10,7 +10,7 @@ public struct Action {
     /// The window its keys are for, as /focus names windows: it runs only with that window in front ("" for any).
     public let window: String
 
-    /// The kinds the agent runs: every kind of the protocol's ACTION_KINDS.
+    /// The kinds the agent runs: every kind of the wire's KINDS (crates/wire/src/action.rs).
     public static let kinds: Set<String> = ["activate_app", "open_with", "press", "select", "set_value", "keys",
                                             "click", "move", "drag", "type", "scroll", "wait", "key_down",
                                             "key_up", "mouse_down", "mouse_up", "seq"]
@@ -106,10 +106,11 @@ public struct Action {
 public enum AgentError: Error, CustomStringConvertible {
     case bad(String)           // the request is wrong
     case unable(String)        // this desktop cannot do it now (a permission missing, an element gone)
+    case stale(String)         // a control's ref no reading knows now (Controls.stale): "stale" in the answer
 
     public var description: String {
         switch self {
-        case .bad(let why), .unable(let why):
+        case .bad(let why), .unable(let why), .stale(let why):
             return why
         }
     }

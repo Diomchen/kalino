@@ -1,7 +1,7 @@
 # kalino-agent for macOS
 
-The part of Kalino that sees a Mac's screen and works its mouse and keys. `uv tool install kalino` brings it already
-built, and `uv tool install .` in a checkout compiles it with Swift; either way `kalino` starts it.
+The part of Kalino that sees a Mac's screen and works its mouse and keys, inside Kalino.app with Kalino's window. The
+installer and `uv tool install kalino` bring it already built, and `kalino` starts it.
 
 To work on it:
 

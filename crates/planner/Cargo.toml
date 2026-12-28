@@ -6,7 +6,7 @@ license = "Apache-2.0"
 description = "The planners: what the model is told and asked, and what its replies come to as the core's decisions"
 
 [dependencies]
-kalino-agent-core = { path = "../agent" }
+kalino-wire = { path = "../wire" }
 kalino-base = { path = "../base" }
 kalino-models = { path = "../models" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }

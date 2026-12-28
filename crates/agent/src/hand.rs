@@ -103,11 +103,14 @@ pub fn obj(v: Value) -> Json {
 struct EarState {
     on: bool,
     all: bool,
+    kept: bool,                                 // all the time as the setting has it, which listen(true) goes back to
     asked_at: f64,
 }
 
 /// Whether the microphone reaches the host: while the user has asked to be heard (the trigger key or the tray menu)
-/// or all the time ("always"). Otherwise /mic carries silence: the stream stays open and no words reach the core.
+/// or all the time ("always"). Otherwise /mic carries silence: the stream stays open and no words reach the core. What
+/// the user's own switches do is protocol/'s (listen, always): the one to hear them now, or nothing at all (listen),
+/// and the one to hear them all the time (set_always); whether anything is heard is `hears`, what the window shows.
 pub struct Ear {
     state: Mutex<EarState>,
     clock: Box<dyn Fn() -> f64 + Send + Sync>,
@@ -117,7 +120,7 @@ pub struct Ear {
 
 impl Ear {
     pub fn new(always: bool, clock: Box<dyn Fn() -> f64 + Send + Sync>) -> Ear {
-        Ear { state: Mutex::new(EarState { on: false, all: always, asked_at: f64::NEG_INFINITY }), clock,
+        Ear { state: Mutex::new(EarState { on: false, all: always, kept: always, asked_at: f64::NEG_INFINITY }), clock,
               changed: Mutex::new(None) }
     }
 
@@ -131,6 +134,7 @@ impl Ear {
         self.state.lock().unwrap().on
     }
 
+    /// Hearing for now, on or off; all the time stays as it is (the core's own end of a request, and the trigger key).
     pub fn set_listening(&self, on: bool) {
         {
             let mut s = self.state.lock().unwrap();
@@ -138,6 +142,21 @@ impl Ear {
                 s.asked_at = (self.clock)();
             }
             s.on = on;
+        }
+        self.tell();
+    }
+
+    /// The user's own switch (the window's microphone, the tray's Start and Stop listening): on, they are heard now,
+    /// and all the time again where the setting has it; off, nothing is heard at all, all the time included, until
+    /// they turn it on again or ask for all the time.
+    pub fn listen(&self, on: bool) {
+        {
+            let mut s = self.state.lock().unwrap();
+            if on && !s.on {
+                s.asked_at = (self.clock)();
+            }
+            s.on = on;
+            s.all = on && s.kept;
         }
         self.tell();
     }
@@ -163,8 +182,20 @@ impl Ear {
         self.state.lock().unwrap().all
     }
 
+    /// The setting: whether the user is to be heard all the time, which the microphone turned on again goes back to;
+    /// whatever is heard now (the microphone turned off hears nothing, the setting on or not). A setting that comes
+    /// again is checked against this, never against `always`: else the microphone turned off would be opened again.
+    pub fn setting(&self) -> bool {
+        self.state.lock().unwrap().kept
+    }
+
+    /// Hearing all the time, on or off (the setting); off leaves hearing for now as it is.
     pub fn set_always(&self, all: bool) {
-        self.state.lock().unwrap().all = all;
+        {
+            let mut s = self.state.lock().unwrap();
+            s.all = all;
+            s.kept = all;
+        }
         self.tell();
     }
 
@@ -182,6 +213,8 @@ impl Ear {
         None
     }
 
+    /// Whether any sound reaches the host now, for whatever reason: what `pass` lets through, and what the window's
+    /// microphone and the tray say (protocol/: listening).
     pub fn hears(&self) -> bool {
         let s = self.state.lock().unwrap();
         s.on || s.all
@@ -292,12 +325,12 @@ impl MenuState {
     pub fn line_in(&self, code: &str) -> String {
         let t = |line: &str| lang::tr_in(code, line, &[]);
         let heard = t(if self.always { "Always listening" } else if self.listening { "Listening" } else { "Not listening" });
-        let core = if self.connected { String::new() } else { t("Core not connected") };
+        let core = if self.connected { String::new() } else { t("Not connected") };
         [core, heard, self.status.clone()].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(&t(", "))
     }
 
     pub fn listen_title(&self) -> String {
-        lang::tr(if self.listening { "Stop listening" } else { "Start listening" }, &[])
+        lang::tr(if self.hears() { "Stop listening" } else { "Start listening" }, &[])
     }
 
     pub fn dict(&self) -> Json {
@@ -323,7 +356,7 @@ pub struct TriggerKey {
 pub const TAP: f64 = 0.45;
 /// A tap this soon after another makes two of them.
 pub const AGAIN: f64 = 0.5;
-pub const RIGHT_CTRL: u16 = 0xA3;
+pub use crate::wire::RIGHT_CTRL;
 
 #[derive(Debug, PartialEq)]
 pub enum Outcome {

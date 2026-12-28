@@ -7,12 +7,13 @@
 //! were made in. The desktop does not report where the pointer is, so cursor_position is switched off; hold_key runs
 //! as key_down, wait, key_up. The rest is every hosted planner's (hosted).
 
-use crate::brief::{click_of, closer, identity, shortcuts_said, int_of, number, open_app, open_app_tool, own_tools, point_at,
-                   stay_quiet_tool, wait_seconds, Failed, Machine, ALONGSIDE_TEXT, BATCH_TEXT, LOOK_FIRST, NOTHING_THERE,
-                   SPEECH_TEXT, WATCH_TEXT};
+use crate::brief::{click_of, click_on, closer, control_of, identity, shortcuts_said, int_of, number, open_app,
+                   open_app_tool, own_tools, point_at, stay_quiet_tool, typed_into, wait_seconds, waited, Failed,
+                   Machine, ALONGSIDE_TEXT, BATCH_TEXT, LOOK_FIRST, NOTHING_THERE, ROLE_TEXT, SPEECH_TEXT, UNTIL_TEXT,
+                   WATCH_TEXT};
 use crate::hosted::{decided, Context, Format, ToolCall};
 use kalino_base::json::{self as pyjson, WIRE};
-use kalino_base::protocol::{Decision, Json, Observation, Step};
+use kalino_base::protocol::{Decision, Json, Observation, Step, CONTROL, ROLE, UNTIL};
 use kalino_base::{keys, py};
 use kalino_models::api::Stop;
 use kalino_models::reply::{Asked, Client, Error, Reply, CUT_SHORT};
@@ -30,6 +31,25 @@ const MOVES: [&str; 10] = ["left_click_drag", "mouse_move", "left_mouse_down", "
 /// Whether this planner runs a call of this name.
 pub fn member(name: &str) -> bool {
     click_of(name).is_some() || MOVES.contains(&name) || name == open_app_tool().name || name == stay_quiet_tool().name
+        || name == CONTROL
+}
+
+/// What the control call does, by its action.
+const CONTROL_ABOUT: &str = "Click, double-click or right-click a control of the list beside the latest screenshot, or \
+    type into one, by its number; or wait until a control with a given label is on the screen.";
+const CONTROL_ACTIONS: [&str; 5] = ["click", "double_click", "right_click", "type", "wait"];
+
+/// The call that names a control of the list beside the screenshot, given beside the computer toolset (whose members
+/// take no fields of ours) where the agent reads the front window's controls.
+pub fn control_tool() -> Value {
+    json!({"name": CONTROL, "description": CONTROL_ABOUT, "input_schema": {"type": "object", "required": ["action"],
+        "properties": {
+            "action": {"type": "string", "enum": CONTROL_ACTIONS},
+            CONTROL: {"type": "integer", "description": "the control's number in that list"},
+            "text": {"type": "string", "description": "the text typed"},
+            UNTIL: {"type": "string", "description": UNTIL_TEXT},
+            ROLE: {"type": "string", "description": ROLE_TEXT},
+            "seconds": {"type": "number", "description": "the most seconds the wait lasts"}}}})
 }
 
 /// The request's thinking setting. With thinking off: Haiku 5.5 takes it disabled; Sonnet 5.5 refuses that and thinks
@@ -142,6 +162,17 @@ fn steps(name: &str, inp: &Json, sx: f64, sy: f64, width: f64, height: f64) -> R
         }
         "wait" => vec![step("wait", Json::from_iter([("seconds".to_string(), json!(wait_seconds(inp.get("duration"))))]))],
         _ if name == open_app_tool().name => open_app(inp).into_iter().collect(),
+        _ if name == CONTROL => {
+            let n = control_of(inp);
+            match text("action", "").as_str() {
+                "click" => vec![click_on(n, "left", 1)],
+                "double_click" => vec![click_on(n, "left", 2)],
+                "right_click" => vec![click_on(n, "right", 1)],
+                "type" => typed_into(&text("text", ""), n),
+                "wait" => vec![step("wait", waited(inp.get("seconds"), inp.get(UNTIL), inp.get(ROLE)))],
+                _ => vec![],
+            }
+        }
         _ => vec![],
     })
 }
@@ -194,6 +225,9 @@ impl Format for Claude {
             json!({"name": t.name, "description": t.text, "input_schema": {"type": "object", "properties": t.args,
                                                                               "required": required}})
         }));
+        if c.s.machine.controls {
+            tools.push(control_tool());
+        }
         let mut a = Asked::new();
         a.insert("system".into(), json!(claude_system(c.today, c.s.spoken, &c.s.machine, c.s.alongside, &c.s.runs_on)));
         a.insert("messages".into(), Value::Array(conversation));
@@ -219,12 +253,21 @@ impl Format for Claude {
         steps(&c.name, &c.args, 1.0, 1.0, f64::MAX, f64::MAX).map_or(1, |s| s.len())
     }
 
-    fn next(&self, url: &str, answers: &[(ToolCall, String, bool)], note: &str, words: &str) -> Vec<Value> {
+    /// Whether the text a call of this tool writes is text it types: type's, and the control call's (its action type).
+    fn types(&self, tool: &str) -> bool {
+        tool == "type" || tool == CONTROL
+    }
+
+    /// Thinking blocks go back as they came, and the API checks each against the conversation it was made in: a list of
+    /// controls taken out of an earlier turn would fail them.
+    fn append_only(&self) -> bool {
+        true
+    }
+
+    fn next(&self, url: &str, answers: &[(ToolCall, String, bool)], note: &str, words: &str, list: &str) -> Vec<Value> {
         let mut results: Vec<Value> = answers.iter().map(|(c, said, failed)| result(c, json!(said), *failed)).collect();
         let mut shown = vec![image(url)];
-        if !note.is_empty() {
-            shown.push(text(note));
-        }
+        shown.extend([list, note].into_iter().filter(|t| !t.is_empty()).map(text));
         let told: Vec<Value> = if words.is_empty() { vec![] } else { vec![text(words)] };
         if let Some((last, said, false)) = answers.last() {
             let mut content: Vec<Value> = if last.name == "screenshot" { vec![] } else { vec![text(said)] };

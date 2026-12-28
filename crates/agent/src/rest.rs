@@ -18,11 +18,13 @@ pub const AFTER_LOOK_NO_CHANGE: f64 = 0.8;   // after a look: no change this lon
 pub const SMALL: usize = 32 * 32;            // a change inside a smaller box is not a change
 // A box redrawn over and over on its own before an action (a video playing, a spinner) is busy: redraws and changes
 // inside it do not keep the screen from resting, nor end a wait (else every action beside a video waits LONGEST). Busy:
-// redrawn at least BUSY_LEAST times in the BUSY_WITHIN seconds before the action, in a box of at most BUSY_MOST of the
-// screen; with one, the screen is not taken to be at rest before BUSY_REST, so that a change inside it (the video
-// paused, its time moved on) has that long to show.
+// redrawn at least BUSY_LEAST times in the BUSY_WITHIN seconds before the action (looked at less often than that, on a
+// machine under load: changed at every look, BUSY_SELDOM looks at least), in a box of at most BUSY_MOST of the screen;
+// with one, the screen is not taken to be at rest before BUSY_REST, so that a change inside it (the video paused, its
+// time moved on) has that long to show.
 pub const BUSY_WITHIN: f64 = 0.6;
 pub const BUSY_LEAST: usize = 6;
+pub const BUSY_SELDOM: usize = 3;
 pub const BUSY_MOST: f64 = 0.5;
 pub const BUSY_REST: f64 = 0.4;
 pub const PUSH_EVERY: f64 = 0.25;            // /watch: a screen still being redrawn is pushed this often at most
@@ -37,6 +39,7 @@ struct Redraw {
 struct History {
     count: usize,
     at: f64,
+    counted: usize,             // the latest redraw that can keep the screen from resting (it came `at`)
     recent: VecDeque<Redraw>,
     quiet: Option<Region>,
 }
@@ -65,8 +68,8 @@ const KEPT: usize = 512;
 
 impl Redraws {
     pub fn new() -> Redraws {
-        Redraws { state: Mutex::new(History { count: 0, at: monotonic(), recent: VecDeque::new(), quiet: None }),
-                  cond: Condvar::new() }
+        let history = History { count: 0, at: monotonic(), counted: 0, recent: VecDeque::new(), quiet: None };
+        Redraws { state: Mutex::new(history), cond: Condvar::new() }
     }
 
     /// The strip whose redraws are not the screen moving (a menu bar, a taskbar: its clock, the icons that move on their
@@ -93,6 +96,7 @@ impl Redraws {
         s.count += 1;
         if !small(&area) && !s.hushed(&area) {
             s.at = at;
+            s.counted = s.count;
         }
         let seq = s.count;
         s.recent.push_back(Redraw { seq, at, area });
@@ -114,17 +118,18 @@ impl Redraws {
         window.iter().filter(|r| !small(&r.area)).filter_map(|r| r.area).reduce(|a, b| a.union(&b))
     }
 
-    /// Since redraw `seen`: how many redraws so far, whether any came outside `busy` and the quiet strip (any at all
-    /// without either), and when the latest that counts came: beyond a small box, outside `busy` and the strip.
+    /// Since redraw `seen`: how many redraws so far, whether any came that counts, and when the latest that counts
+    /// came. One counts beyond a small box, outside `busy` and the quiet strip.
     pub fn since(&self, seen: usize, busy: Option<Region>) -> (usize, bool, f64) {
         let s = self.state.lock().unwrap();
         if busy.is_none() && s.quiet.is_none() {
-            return (s.count, s.count != seen, s.at);
+            return (s.count, s.counted > seen, s.at);
         }
-        let aside = |a: &Option<Region>| s.hushed(a) || matches!((busy, a), (Some(b), Some(a)) if b.contains(a));
+        let inside = |a: &Option<Region>| matches!((busy, a), (Some(b), Some(a)) if b.contains(a));
+        let aside = |a: &Option<Region>| small(a) || s.hushed(a) || inside(a);
         let lost = s.recent.front().map_or(s.count != seen, |r| r.seq > seen + 1);     // older than those kept
         let fresh = lost || s.recent.iter().any(|r| r.seq > seen && !aside(&r.area));
-        let counts = s.recent.iter().rev().find(|r| !aside(&r.area) && !small(&r.area));
+        let counts = s.recent.iter().rev().find(|r| !aside(&r.area));
         (s.count, fresh, counts.map_or(f64::NEG_INFINITY, |r| r.at))
     }
 
@@ -168,10 +173,13 @@ impl Eyes {
         }
         let Some(b) = *self.moving.lock().unwrap() else { return Ok(None) };
         let (before, t0) = ((self.grab)()?, monotonic());
-        while monotonic() - t0 < BUSY_WITHIN / BUSY_LEAST as f64 {       // it moves at least this often if it still does
+        loop {                                      // looked at once at least, however late this thread is let run
             std::thread::sleep(Duration::from_secs_f64(POLL));
             if changed(&(self.grab)()?, &before, SMALL, &b.outside(&before)) {
                 return Ok(Some(b));
+            }
+            if monotonic() - t0 >= BUSY_WITHIN / BUSY_LEAST as f64 {   // it moves at least this often if it still does
+                break;
             }
         }
         *self.moving.lock().unwrap() = None;
@@ -186,8 +194,10 @@ fn usable(busy: Option<Region>, screen: &Frame) -> Option<Region> {
 
 /// The screen after an action, watched from `before` (a frame showing `seen` redraws) until it comes to rest.
 /// until() can be asked twice: first with short bounds (a look before the screen has come to rest), then with the
-/// usual ones, going on from there. With redraws the screen is looked at only once it has gone `rest` without one (and
-/// when the time is up while it is still being redrawn); without, every POLL.
+/// usual ones, going on from there. With redraws the screen is looked at only once it has gone `rest` without one that
+/// counts (Redraws::since), and as the wait ends when it was redrawn since the last look, where it counts or not: a
+/// small box redrawn as often as the screen can be looked at (a spinner) would else have it looked at over and over
+/// until the time is up. Without redraws, every POLL.
 pub struct Rest {
     eyes: Arc<Eyes>,
     pub busy: Option<Region>,   // busy on its own before the action
@@ -248,12 +258,12 @@ impl Rest {
             let waited = t - self.t0;
             let (count, fresh, at) = redraws.since(self.seen, self.busy);
             if waited >= longest {
-                if fresh {
+                if count != self.seen {                 // the picture shows all that was redrawn
                     self.look(count, at)?;
                 }
                 return Ok(rounded(waited));
             }
-            if fresh {                                  // redrawn since the last look at it, outside the busy box
+            if fresh {                                  // redrawn where it counts since the last look at it
                 if t - at >= rest {
                     self.look(count, at)?;
                 } else {
@@ -281,9 +291,7 @@ impl Rest {
             if now.width == self.latest.width && now.height == self.latest.height {
                 let beside = |s: Region| s.outside(&now).into_iter().max_by_key(Region::area);     // the strip is along an edge
                 let squares = changed_tiles(&self.latest, &now, strip.and_then(beside).unwrap_or(now.whole()));
-                if !squares.is_empty() {
-                    self.looks.push_back((t, squares));
-                }
+                self.looks.push_back((t, squares));     // a change or none: how often the screen was looked at too
             }
             self.looks.retain(|&(at, _)| at > t - BUSY_WITHIN);
             self.take(now, t);
@@ -291,7 +299,7 @@ impl Rest {
             if (self.changed && t - self.since >= rest) || (!self.changed && waited >= quiet) || waited >= longest {
                 // At rest but for the busy box, that one is moving still; with the time up, what kept the wait going.
                 let on = if waited >= longest { usable(self.over_and_over(), &self.latest) } else {
-                    self.busy.filter(|_| !self.looks.is_empty())
+                    self.busy.filter(|_| self.looks.iter().any(|(_, squares)| !squares.is_empty()))
                 };
                 *self.eyes.moving.lock().unwrap() = on;
                 return Ok(rounded(waited));
@@ -299,14 +307,16 @@ impl Rest {
         }
     }
 
-    /// The box of the squares that changed in at least BUSY_LEAST of the late looks: square by square, so that what
-    /// changed once meanwhile, wherever it is (the action's own effect, a caret blinking), is no part of it.
+    /// The box of the squares that changed in at least BUSY_LEAST of the late looks, or at every one of them where
+    /// there were fewer (BUSY_SELDOM at least): square by square, so that what changed once meanwhile, wherever it is
+    /// (the action's own effect, a caret blinking), is no part of it.
     fn over_and_over(&self) -> Option<Region> {
+        let least = BUSY_LEAST.min(self.looks.len()).max(BUSY_SELDOM);
         let mut times: HashMap<usize, usize> = HashMap::new();
         for &square in self.looks.iter().flat_map(|(_, squares)| squares) {
             *times.entry(square).or_default() += 1;
         }
-        times.into_iter().filter(|&(_, n)| n >= BUSY_LEAST).map(|(square, _)| tile_region(square, &self.latest))
+        times.into_iter().filter(|&(_, n)| n >= least).map(|(square, _)| tile_region(square, &self.latest))
             .reduce(|a, b| a.union(&b))
     }
 }

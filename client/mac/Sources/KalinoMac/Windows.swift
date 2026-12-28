@@ -14,7 +14,15 @@ func _AXUIElementGetWindow(_ element: AXUIElement, _ id: inout CGWindowID) -> AX
 /// Windows, focus, controls and apps, read from the window server and the Accessibility API.
 final class Windows {
     private let lock = NSLock()
-    private var refs: [String: AXUIElement] = [:]     // the controls of the last observation that read them
+    private let named = Refs<AXUIElement>(hash: { Int(bitPattern: CFHash($0)) }, same: { CFEqual($0, $1) })
+    var page: Place?                                  // where the conversation's page shows (WebPanel)
+
+    init() {
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil,
+                                               queue: nil) { [weak self] _ in
+            self?.webControlsEnd()
+        }
+    }
 
     static func hex(_ id: CGWindowID) -> String {
         id == 0 ? "" : String(format: "0x%08x", id)
@@ -91,7 +99,7 @@ final class Windows {
         return nil
     }
 
-    /// The app with the keyboard focus and its focused window.
+    /// The app with the keyboard focus and its focused window; asked to show its pages' controls (webControls).
     private func focusedApp() -> (pid: pid_t, name: String)? {
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, 0.25)
@@ -100,13 +108,65 @@ final class Windows {
            let v = value, CFGetTypeID(v) == AXUIElementGetTypeID() {
             var pid: pid_t = 0
             if AXUIElementGetPid(v as! AXUIElement, &pid) == .success {
+                webControls(pid)
                 return (pid, NSRunningApplication(processIdentifier: pid)?.localizedName ?? "")
             }
         }
         guard let app = NSWorkspace.shared.frontmostApplication else {
             return nil
         }
+        webControls(app.processIdentifier)
         return (app.processIdentifier, app.localizedName ?? "")
+    }
+
+    /// The processes asked to show their pages' controls (webControls), each with what it was asked, and those being
+    /// asked now.
+    private var webAsked: [pid_t: String] = [:]
+    private var webAsking = Set<pid_t>()
+
+    /// Chromium's browsers, by their bundle ids' starts: Chrome, Edge, Brave, Arc, Vivaldi, Opera, Chromium.
+    private static let chromium = ["com.google.Chrome", "com.microsoft.edgemac", "com.brave.Browser",
+                                   "company.thebrowser.", "com.vivaldi.Vivaldi", "com.operasoftware.Opera",
+                                   "org.chromium.Chromium"]
+
+    /// A browser built on Chromium shows the controls of its pages to another program only while a screen reader asks
+    /// for them, as VoiceOver does (AXEnhancedUserInterface); an app built on Electron, while one asks as Electron
+    /// has it (AXManualAccessibility). Safari always shows them. Without them a click that names what it clicks is
+    /// neither aimed nor checked on a page, and the model, shown none of the page's controls, guesses where they are:
+    /// on 12-27 a calculator on a page in Chrome got 9 and 6 pressed on the row of 1, and every search opened a new
+    /// tab. Chrome showed them in the night of 12-26 while something else had asked; started again, it did not.
+    /// Asked once for each process that answered (one busy, starting or drawing, is asked again the next time, as is
+    /// one asked before Kalino may use Accessibility); an app that has no such setting ignores it. Each is told it no longer needs to as Kalino ends (webControlsEnd).
+    private func webControls(_ pid: pid_t) {
+        guard pid != ProcessInfo.processInfo.processIdentifier,
+              lock.withLock({ webAsked[pid] == nil && webAsking.insert(pid).inserted }) else {
+            return
+        }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        let id = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+        let asks = Windows.chromium.contains { id.hasPrefix($0) } ? "AXEnhancedUserInterface" : "AXManualAccessibility"
+        let answer = AXUIElementSetAttributeValue(app, asks as CFString, kCFBooleanTrue)
+        lock.withLock {
+            webAsking.remove(pid)
+            // asked again the next time: one busy (cannotComplete), one asked before Kalino may use Accessibility
+            // (apiDisabled: the user grants it as Kalino starts for the first time), one whose app was not known yet
+            if answer != .cannotComplete && answer != .apiDisabled && !id.isEmpty {
+                webAsked[pid] = asks
+            }
+        }
+    }
+
+    /// As Kalino ends, each process asked to show its pages' controls that still runs is told it no longer needs to,
+    /// as VoiceOver tells it when it stops: Chrome would otherwise keep every page's whole tree, as a screen reader
+    /// wants it, until it quits.
+    private func webControlsEnd() {
+        let asked = lock.withLock { webAsked }
+        for (pid, asks) in asked where NSRunningApplication(processIdentifier: pid) != nil {
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, 0.25)
+            AXUIElementSetAttributeValue(app, asks as CFString, kCFBooleanFalse)
+        }
     }
 
     private func focusedWindowElement(_ pid: pid_t) -> AXUIElement? {
@@ -140,57 +200,22 @@ final class Windows {
 
     private static let wanted: [String] = [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
                                            kAXValueAttribute, kAXPositionAttribute, kAXSizeAttribute,
-                                           kAXSelectedAttribute, kAXChildrenAttribute]
-    private static let acting: Set<String> = ["AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton",
-                                              "AXMenuButton", "AXTextField", "AXTextArea", "AXComboBox", "AXRow",
-                                              "AXCell", "AXLink", "AXMenuItem", "AXTab", "AXDisclosureTriangle",
-                                              "AXSlider", "AXIncrementor", "AXSearchField"]
+                                           kAXSelectedAttribute, kAXChildrenAttribute, kAXSubroleAttribute]
 
-    /// The focused window's controls, breadth first, at most `limit` and for at most `budget` seconds: the ones
-    /// that act or say something, each with a ref that stays good until the next reading of them.
-    func elements(limit: Int = 300, budget: Double = 0.08) -> [[String: Any]] {
-        guard let app = focusedApp(), let window = focusedWindowElement(app.pid) else {
-            return []
-        }
-        let t0 = monotonic()
-        var queue: [AXUIElement] = [window]
-        var out: [[String: Any]] = []
-        var found: [String: AXUIElement] = [:]
-        while !queue.isEmpty && out.count < limit && monotonic() - t0 < budget {
-            let el = queue.removeFirst()
-            var values: CFArray?
-            guard AXUIElementCopyMultipleAttributeValues(el, Windows.wanted as CFArray, AXCopyMultipleAttributeOptions(),
-                                                         &values) == .success,
-                  let v = values as? [Any], v.count == Windows.wanted.count else {
-                continue
-            }
-            let role = v[0] as? String ?? ""
-            let label = labelOf(v)
-            let value = text(v[3])
-            if let children = v[7] as? [AXUIElement] {
-                queue.append(contentsOf: children)
-            }
-            guard let frame = frameOf(v),
-                  Windows.acting.contains(role) || !label.isEmpty || (!value.isEmpty && role == "AXStaticText") else {
-                continue
-            }
-            let ref = "e\(out.count + 1)"
-            found[ref] = el
-            var names: CFArray?
-            let actions = Windows.acting.contains(role) && AXUIElementCopyActionNames(el, &names) == .success
-                ? (names as? [String] ?? []) : []
-            out.append(["ref": ref, "role": role, "label": label, "value": value, "actions": actions,
-                        "selected": (v[6] as? Bool) ?? false,
-                        "frame": box(frame)])
-        }
-        lock.lock()
-        refs = found
-        lock.unlock()
-        return out
+    /// The front window's controls as the model is shown them beside each screenshot (Controls), with its app's open
+    /// menus and popups first (Nearby.front, as /near reads a whole window), each named by its ref (Refs), which a
+    /// click or typing may give in place of a point: its role, label and value, whether it is selected, and the part
+    /// of it shown, in points from the top left of the main display. None while this app has the focus.
+    func elements() -> [String: Any] {
+        let screen = CGDisplayBounds(CGMainDisplayID())
+        let start = monotonic()
+        return Controls.answer(Controls.read(roots: front(on: screen) ?? [], screen: screen, start: start) {
+            seen($0)
+        }, refs: named)
     }
 
     private static let upward: [String] = [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
-                                           kAXValueAttribute, kAXParentAttribute]
+                                           kAXValueAttribute, kAXParentAttribute, kAXSubroleAttribute]
 
     /// The controls at a point of the screen (in points), the deepest first, up to their window: [[role, name]],
     /// the name being the title, else the description, else the value. Our own windows are looked through: when the
@@ -206,7 +231,8 @@ final class Windows {
                 break
             }
             let role = v[0] as? String ?? ""
-            path.append([role, [v[1], v[2]].compactMap { $0 as? String }.first { !$0.isEmpty } ?? text(v[3])])
+            let value = Controls.shownValue(role: role, subrole: v[5] as? String ?? "", value: text(v[3]))
+            path.append([role, [v[1], v[2]].compactMap { $0 as? String }.first { !$0.isEmpty } ?? value])
             let parent = v[4] as CFTypeRef
             at = role == kAXWindowRole || CFGetTypeID(parent) != AXUIElementGetTypeID() ? nil : (parent as! AXUIElement)
         }
@@ -242,8 +268,11 @@ final class Windows {
               let v = values as? [Any], v.count == Windows.wanted.count else {
             return nil
         }
-        return Nearby.Element(role: v[0] as? String ?? "", label: labelOf(v), value: text(v[3]), frame: frameOf(v),
-                              selected: (v[6] as? Bool) ?? false, children: v[7] as? [AXUIElement] ?? [])
+        let role = v[0] as? String ?? "", subrole = v[8] as? String ?? ""
+        return Nearby.Element(role: role, label: Controls.place(subrole: subrole) ? "" : labelOf(v),
+                              value: Controls.shownValue(role: role, subrole: subrole, value: text(v[3])),
+                              frame: frameOf(v), selected: (v[6] as? Bool) ?? false,
+                              children: v[7] as? [AXUIElement] ?? [])
     }
 
     private static let holding: [String] = [kAXMenuBarAttribute, kAXChildrenAttribute, kAXWindowsAttribute]
@@ -315,12 +344,14 @@ final class Windows {
     }
 
     /// The deepest element at a point of the screen. Our own windows are looked through: when the point hits one,
-    /// the app of the frontmost other window there is asked.
+    /// the app of the frontmost other window there is asked. So is the conversation's page (`page`, where it shows),
+    /// whose controls a process of WebKit's has: one of them is ours when its window is.
     private func under(_ x: Double, _ y: Double) -> AXUIElement? {
         let me = ProcessInfo.processInfo.processIdentifier
         let at = hit(AXUIElementCreateSystemWide(), x, y)
         var pid: pid_t = 0
-        guard let el = at, AXUIElementGetPid(el, &pid) == .success, pid == me else {
+        guard let el = at, AXUIElementGetPid(el, &pid) == .success,
+              pid == me || (page?.contains(CGPoint(x: x, y: y)) == true && owner(windowOf: el) == me) else {
             return at
         }
         let other = list().first { w in
@@ -331,6 +362,17 @@ final class Windows {
             return CGRect(x: wx, y: wy, width: ww, height: wh).contains(CGPoint(x: x, y: y))
         }
         return (other?["pid"] as? Int).flatMap { hit(AXUIElementCreateApplication(pid_t($0)), x, y) }
+    }
+
+    /// The process that has an element's window (0: none known).
+    private func owner(windowOf el: AXUIElement) -> pid_t {
+        var value: CFTypeRef?
+        var pid: pid_t = 0
+        guard AXUIElementCopyAttributeValue(el, kAXWindowAttribute as CFString, &value) == .success, let v = value,
+              CFGetTypeID(v) == AXUIElementGetTypeID(), AXUIElementGetPid(v as! AXUIElement, &pid) == .success else {
+            return 0
+        }
+        return pid
     }
 
     /// An element's label from its values read as Windows.wanted lists them: the title, else the description.
@@ -344,10 +386,6 @@ final class Windows {
             return nil
         }
         return CGRect(origin: o, size: s)
-    }
-
-    private func box(_ f: CGRect) -> [String: Any] {
-        ["x": f.minX, "y": f.minY, "w": f.width, "h": f.height]
     }
 
     /// The deepest element at a point under `root` (the whole screen, or one app).
@@ -383,13 +421,47 @@ final class Windows {
         return AXValueGetValue(v as! AXValue, .cgSize, &s) ? s : nil
     }
 
+    /// The control a ref of the readings names, while it is known (Refs); stale otherwise.
     private func element(_ ref: String) throws -> AXUIElement {
-        lock.lock()
-        defer { lock.unlock() }
-        guard let el = refs[ref] else {
-            throw AgentError.unable("no element \(ref) in the last observation")
+        guard let el = named.node(ref) else {
+            throw Controls.stale(ref)
         }
         return el
+    }
+
+    /// Where a click reaches the control `ref` names, as it is now: the middle of its part on the screen, when what is
+    /// there (this app's windows looked through) is the control or inside it; nil when a click there lands on
+    /// something else (the control is covered, scrolled away or off the screen).
+    func reach(_ ref: String) throws -> CGPoint? {
+        let el = try element(ref)
+        var values: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(el, Windows.placing as CFArray, AXCopyMultipleAttributeOptions(),
+                                                     &values) == .success,
+              let v = values as? [Any], v.count == 2, let o = point(v[0]), let s = size(v[1]),
+              let shown = overlap(CGRect(origin: o, size: s), CGDisplayBounds(CGMainDisplayID())) else {
+            return nil
+        }
+        var at = under(shown.midX, shown.midY)
+        for _ in 0..<40 {
+            guard let hit = at else {
+                return nil
+            }
+            if CFEqual(hit, el) {
+                return CGPoint(x: shown.midX, y: shown.midY)
+            }
+            var parent: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(hit, kAXParentAttribute as CFString, &parent) == .success,
+                  let p = parent, CFGetTypeID(p) == AXUIElementGetTypeID() else {
+                return nil
+            }
+            at = (p as! AXUIElement)
+        }
+        return nil
+    }
+
+    /// The control `ref` names takes the keyboard; whether it did.
+    func focus(_ ref: String) throws -> Bool {
+        AXUIElementSetAttributeValue(try element(ref), kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
     }
 
     func press(_ ref: String) throws {
@@ -445,7 +517,9 @@ final class Windows {
     /// would be lost (a run of 12-25: Gmail on a Google page behind Finder came forward and did not open). Nothing
     /// where the first thing at the point, front to back, is the window in front, a menu, a popover or anything else
     /// above the apps' windows, or one of this agent's own. True where that window is in front within `within` s; the
-    /// click goes either way.
+    /// click goes either way. A window that is the front app's first one on the screen is in front, read from the
+    /// window list alone: Accessibility is asked only for one behind, as an app busy drawing (a web page's editor after
+    /// each click of a run of them) answers it late or not at all, and each click waited the most for it (12-27).
     @discardableResult
     func bringForward(at point: CGPoint, within: Double = 0.5) -> Bool {
         let me = Int(ProcessInfo.processInfo.processIdentifier)
@@ -454,6 +528,12 @@ final class Windows {
         }), hit.level == 0, let number = hit.window[kCGWindowNumber as String] as? Int,
               let owner = hit.window[kCGWindowOwnerPID as String] as? Int else {
             return false
+        }
+        if Int(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1) == owner,
+           let first = onScreen().first(where: { w, level, _ in
+               level == 0 && (w[kCGWindowOwnerPID as String] as? Int) == owner
+           }), first.window[kCGWindowNumber as String] as? Int == number {
+            return true
         }
         let id = Windows.hex(CGWindowID(number))
         if focus().window == id {

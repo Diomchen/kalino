@@ -32,7 +32,7 @@ struct App {
 /// Where menus find applications, the folder that wins first.
 fn menus() -> Vec<PathBuf> {
     let var = |name| env::var(name).ok().filter(|v| !v.is_empty());
-    let home = PathBuf::from(var("HOME").unwrap_or_default());
+    let home = kalino_agent_core::folder::user_home();
     let mine = var("XDG_DATA_HOME").map_or(home.join(".local/share"), PathBuf::from);
     let shared = var("XDG_DATA_DIRS").unwrap_or("/usr/local/share:/usr/share".into());
     let more = ["/var/lib/flatpak/exports/share", "/var/lib/snapd/desktop"];

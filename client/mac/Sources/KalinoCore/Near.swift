@@ -130,20 +130,49 @@ public struct Nearby {
         return roots
     }
 
-    /// What says something (a label or a value) inside `area`, read breadth first from `roots`, in their order: an
-    /// element whose shown part (its frame cut to `screen` and to the frames of the clipping elements holding it) lies
-    /// outside the area is passed over with all it holds, and each frame found is its shown part; a menu held by a
-    /// menu item or a menu bar item that is not selected is shut, and passed over too. At most `limit` elements are
-    /// read, for at most `budget` seconds after `start` (on `clock`); partial when either stopped the reading.
-    public static func read<Node>(from roots: [Node], in area: CGRect, screen: CGRect, limit: Int, budget: Double,
-                                  start: Double, clock: () -> Double = monotonic,
-                                  element: (Node) -> Element<Node>?) -> Nearby {
-        var queue: [(node: Node, clip: CGRect, shut: Bool)] = roots.map { (node: $0, clip: screen, shut: false) }
-        var next = 0                             // the elements read, and where the next one waits in the queue
-        var found: [[String: Any]] = []
-        while next < queue.count && next < limit && clock() - start < budget {
-            let (node, held, shut) = queue[next]
-            next += 1
+    /// An element a walk found: the node it is, as it was read, and the part of it shown.
+    public struct Seen<Node> {
+        public var node: Node
+        public var element: Element<Node>
+        public var shown: CGRect
+    }
+
+    /// The orders a walk reads in. Breadth first: level by level, what is highest first (/near). As a screen reader
+    /// reads: each element, then all it holds, then what follows it, so a window from its top down and a web page in
+    /// the order its text runs (the list, which a cut then ends at the bottom of the page, wherever its controls lie
+    /// in the tree: Google's calculator keys are among the deepest of its page).
+    public enum Order {
+        case breadth, reading
+    }
+
+    /// The walk every reading of the controls makes, for /near (read) and for the list that goes with each screenshot
+    /// (Controls): from `roots`, in their order, then in `order`. An element whose shown part (its frame cut to
+    /// `screen` and to the frames of the clipping elements holding it) lies outside `area` is passed over with all it
+    /// holds; a menu held by a menu item or a menu bar item that is not selected is shut, and passed over too. What it
+    /// `keeps` (what says something: a label or a value, unless asked otherwise) is found, with its shown part; `keeps`
+    /// is told whether the element lies inside one that `says` what it holds (its label has their words: a named
+    /// link). At most `limit` elements are visited and `most` found, for at most `budget` seconds after `start` (on
+    /// `clock`); partial when any of these stopped the walk before its end.
+    public static func walk<Node>(from roots: [Node], in area: CGRect, screen: CGRect, limit: Int, most: Int = .max,
+                                  budget: Double, start: Double, clock: () -> Double = monotonic,
+                                  order: Order = .breadth,
+                                  says: (Element<Node>) -> Bool = { _ in false },
+                                  keeps: (Element<Node>, Bool) -> Bool = { e, _ in
+                                      !e.label.isEmpty || !e.value.isEmpty
+                                  },
+                                  element: (Node) -> Element<Node>?) -> (seen: [Seen<Node>], partial: Bool) {
+        typealias Waiting = (node: Node, clip: CGRect, shut: Bool, said: Bool)
+        let first: [Waiting] = roots.map { (node: $0, clip: screen, shut: false, said: false) }
+        var queue: [Waiting] = order == .reading ? first.reversed() : first      // read from the end, or from `next`
+        var next = 0
+        var visited = 0
+        var seen: [Seen<Node>] = []
+        while next < queue.count && visited < limit && seen.count < most && clock() - start < budget {
+            let (node, held, shut, said) = order == .reading ? queue.removeLast() : queue[next]
+            if order == .breadth {
+                next += 1
+            }
+            visited += 1
             guard let e = element(node), !(shut && e.role == "AXMenu") else {
                 continue
             }
@@ -157,14 +186,31 @@ public struct Nearby {
             }
             let inner = clipping.contains(e.role) ? shown ?? clip : clip
             let shuts = opening.contains(e.role) && !e.selected
-            queue.append(contentsOf: e.children.map { (node: $0, clip: inner, shut: shuts) })
-            guard let shown, !e.label.isEmpty || !e.value.isEmpty else {
+            let quiet = said || says(e)
+            let under = e.children.map { (node: $0, clip: inner, shut: shuts, said: quiet) }
+            queue.append(contentsOf: order == .reading ? under.reversed() : under)
+            guard let shown, keeps(e, said) else {
                 continue
             }
-            found.append(["role": e.role, "label": e.label, "value": e.value,
-                          "frame": ["x": Double(shown.minX), "y": Double(shown.minY), "w": Double(shown.width),
-                                    "h": Double(shown.height)]])
+            seen.append(Seen(node: node, element: e, shown: shown))
         }
-        return Nearby(found: found, partial: next < queue.count)
+        return (seen, next < queue.count)
+    }
+
+    /// What says something (a label or a value) inside `area`, as the walk reads it from `roots`, each with its shown
+    /// part as its frame.
+    public static func read<Node>(from roots: [Node], in area: CGRect, screen: CGRect, limit: Int, budget: Double,
+                                  start: Double, clock: () -> Double = monotonic,
+                                  element: (Node) -> Element<Node>?) -> Nearby {
+        let (seen, partial) = walk(from: roots, in: area, screen: screen, limit: limit, budget: budget, start: start,
+                                   clock: clock, element: element)
+        return Nearby(found: seen.map { s in
+            ["role": s.element.role, "label": s.element.label, "value": s.element.value, "frame": box(s.shown)]
+        }, partial: partial)
+    }
+
+    /// A frame as the agent's answers give it: {"x", "y", "w", "h"}, in points.
+    public static func box(_ f: CGRect) -> [String: Any] {
+        ["x": Double(f.minX), "y": Double(f.minY), "w": Double(f.width), "h": Double(f.height)]
     }
 }

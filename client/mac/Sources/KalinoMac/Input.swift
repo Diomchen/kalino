@@ -12,11 +12,16 @@ final class Input {
     static let mark: Int64 = 0x05D_0A6E
     /// Lines a scroll of one moves, as one notch of a wheel moves a page on Linux.
     static let linesPerNotch: Int32 = 3
-    static let keyGap = 0.002                    // seconds between keys typed, as a fast hand leaves
+    static let keyGap = 0.005                    // seconds between keys typed, as a fast hand leaves
+    /// Seconds after a click before its first key, and after the first key of a text before the rest: a field that
+    /// opens a list as it is focused or on its first letter (Safari's AutoFill on an email, a phone or a city) takes
+    /// a key sent while the list appears, so a text typed at once lost its second letter.
+    static let settle = (afterClick: 0.1, afterFirstKey: 0.06)
     private let source = CGEventSource(stateID: .hidSystemState)
     private let lock = NSLock()
     private var left = CGPoint.zero                      // where the last action left the pointer
     private var held = false                             // the left button, down by press()
+    private var clickedAt = -Double.infinity             // the last click's moment (systemUptime)
 
     init() {
         source?.localEventsSuppressionInterval = 0       // the user's own mouse is never held back after ours
@@ -120,6 +125,7 @@ final class Input {
         }
         modifiers(hold, down: false)
         leave(p)
+        clickedAt = ProcessInfo.processInfo.systemUptime
     }
 
     func press(at p: CGPoint, down: Bool) {
@@ -219,12 +225,18 @@ final class Input {
     }
 
     /// Text typed at the focus. Plain ASCII under an input source that types it goes as typed characters (a line
-    /// break as the return key); anything else is pasted, so an input method (Pinyin, say) cannot catch the keys.
+    /// break as the return key), a moment after a click and after its first key (settle); anything else is pasted, so
+    /// an input method (Pinyin, say) cannot catch the keys.
     func type(_ text: String) throws {
         guard text.allSatisfy(\.isASCII), Layout.typesASCII() else {
             try paste(text)
             return
         }
+        let sinceClick = ProcessInfo.processInfo.systemUptime - clickedAt
+        if sinceClick < Input.settle.afterClick {
+            Thread.sleep(forTimeInterval: Input.settle.afterClick - sinceClick)
+        }
+        var first = true
         for part in Keys.typing(text) {
             switch part {
             case .key(let name):
@@ -236,12 +248,14 @@ final class Input {
                     case .key(let code, let shift):
                         key(code, down: true, flags: shift ? .maskShift : [])
                         key(code, down: false, flags: shift ? .maskShift : [])
-                        Thread.sleep(forTimeInterval: Input.keyGap)
+                        Thread.sleep(forTimeInterval: first ? Input.settle.afterFirstKey : Input.keyGap)
                     case .text(let rest):
                         characters(rest)
                     }
+                    first = false
                 }
             }
+            first = false
         }
     }
 

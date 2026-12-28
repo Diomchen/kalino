@@ -1,0 +1,19 @@
+{
+  "about": "The user's words as the conversation shows them, the same on every platform (Swift Transcript, Rust transcript.rs). A piece is [key, words so far]; null is a line of something else between. Each line out: '+ ' a new line, '= ' the last one rewritten, '|' the break.",
+  "talk": [
+    {"said": [["u1", "打开"], ["u1", "打开浏览器。"], ["u2", "然后"], ["u2", "然后搜天气。"], ["u3", "谢谢"]],
+     "lines": ["+ 打开", "= 打开浏览器。", "= 打开浏览器。然后", "= 打开浏览器。然后搜天气。", "= 打开浏览器。然后搜天气。谢谢"]},
+    {"said": [["u1", "Open Google."], ["u2", "And Gmail"]], "lines": ["+ Open Google.", "= Open Google. And Gmail"]},
+    {"said": [["u1", "打开浏览器。"], ["u2", "然后"], null, ["u2", "然后，搜天气。"], ["u3", "好"]],
+     "lines": ["+ 打开浏览器。", "= 打开浏览器。然后", "|", "+ 搜天气。", "= 搜天气。好"]},
+    {"said": [["u1", "Hi."], null, ["u1", "Hi."], ["u2", "Open Mail"]], "lines": ["+ Hi.", "|", "+ Open Mail"]},
+    {"said": [["u1", "Open Gmail"], null, ["u1", "Open G mail now"]], "lines": ["+ Open Gmail", "|", "+ Open G mail now"]}
+  ],
+  "joined": [
+    {"parts": ["Open it.", "", "Now"], "joined": "Open it. Now"},
+    {"parts": ["好的。", "Open it"], "joined": "好的。Open it"},
+    {"parts": ["Open", "それ"], "joined": "Openそれ"},
+    {"parts": ["네", "OK"], "joined": "네OK"},
+    {"parts": [], "joined": ""}
+  ]
+}

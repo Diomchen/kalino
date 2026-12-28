@@ -31,6 +31,7 @@ public final class Redraws {
     private let cond = NSCondition()
     private var count = 0
     private var at = monotonic()
+    private var counted = 0                    // the latest redraw that can keep the screen from resting (at `at`)
     private var recent: [(seq: Int, at: Double, box: Region?)] = []
     private var strip: Region?
     private var icon: Region?
@@ -113,6 +114,7 @@ public final class Redraws {
         count += n
         if moves(box) {
             at = time
+            counted = count
         }
         recent.append((count, time, box))
         if recent.count > Redraws.kept {
@@ -138,18 +140,19 @@ public final class Redraws {
         return boxes.dropFirst().reduce(first) { $0.union($1) }
     }
 
-    /// Since redraw `seen`: how many redraws so far, whether any came outside `busy` and the quiet strip (any at all
-    /// without either), and when the latest that counts came: beyond a small box, outside `busy` and the strip.
+    /// Since redraw `seen`: how many redraws so far, whether any came that counts, and when the latest that counts
+    /// came. One counts beyond a small box, outside `busy` and the quiet strip.
     public func since(_ seen: Int, outside busy: Region?) -> (count: Int, fresh: Bool, at: Double) {
         cond.lock()
         defer { cond.unlock() }
         guard busy != nil || strip != nil else {
-            return (count, count != seen, at)
+            return (count, counted > seen, at)
         }
-        let aside = { (box: Region?) in self.hushed(box) || (box.flatMap { b in busy.map { $0.contains(b) } } ?? false) }
+        let inside = { (box: Region?) in box.flatMap { b in busy.map { $0.contains(b) } } ?? false }
+        let aside = { (box: Region?) in !self.moves(box) || inside(box) }
         let lost = recent.first.map { $0.seq > seen + 1 } ?? (count != seen)     // older than those kept
         let fresh = lost || recent.contains { $0.seq > seen && !aside($0.box) }
-        let counts = recent.last { r in !aside(r.box) && (r.box.map { $0.area >= Timing.small } ?? true) }
+        let counts = recent.last { !aside($0.box) }
         return (count, fresh, counts?.at ?? -Double.infinity)
     }
 
@@ -168,8 +171,10 @@ public final class Redraws {
 
 /// The screen after an action, watched from `before` (a frame showing `seen` redraws) until it comes to rest.
 /// until() can be asked twice: first with short bounds (a look before the screen has come to rest), then with the
-/// usual ones, going on from there. With redraws the screen is looked at only once it has gone `rest` without a
-/// redraw (and when the time is up while it is still being redrawn); without, every Timing.poll.
+/// usual ones, going on from there. With redraws the screen is looked at only once it has gone `rest` without one that
+/// counts (Redraws.since), and as the wait ends when it was redrawn since the last look, where it counts or not: a
+/// small box redrawn as often as the screen can be looked at (a spinner) would else have it looked at over and over
+/// until the time is up. Without redraws, every Timing.poll.
 public final class Rest {
     private let grab: () throws -> Frame
     private let redraws: Redraws?
@@ -223,12 +228,12 @@ public final class Rest {
             let waited = t - t0
             let (count, fresh, at) = redraws.since(seen, outside: busy)
             if waited >= longest {
-                if fresh {
+                if count != seen {                  // the picture shows all that was redrawn
                     try look(count: count, at: at)
                 }
                 return rounded(waited)
             }
-            if fresh {                              // redrawn since the last look at it, outside the busy box
+            if fresh {                              // redrawn where it counts since the last look at it
                 if t - at >= rest {
                     try look(count: count, at: at)
                 } else {

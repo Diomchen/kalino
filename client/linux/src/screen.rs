@@ -25,14 +25,17 @@ pub fn err(e: impl std::fmt::Display) -> Error {
 x11rb::atom_manager! {pub Atoms: AtomCookies {
     _NET_ACTIVE_WINDOW, _NET_CLIENT_LIST_STACKING, _NET_WM_NAME, _NET_WM_PID, _XROOTPMAP_ID,
 }}
-#[derive(Default, Clone, Copy)]
+/// The agent's own windows on the screen, which a picture of it does not show and a click of the agent's goes through:
+/// its windows (the page's and what that opens, a tooltip or a menu, as the screen has them, frames and all:
+/// Screen::own) and the mark of its click (Ring).
+#[derive(Default, Clone)]
 pub struct Overlays {
-    pub panel: Option<(Window, Rectangle)>,
+    pub windows: Vec<(Window, Rectangle)>,
     pub ring: Option<(Window, Rectangle)>,
 }
 impl Overlays {
     fn contains(&self, id: Window) -> bool {
-        self.panel.is_some_and(|p| p.0 == id) || self.ring.is_some_and(|p| p.0 == id)
+        self.windows.iter().any(|p| p.0 == id) || self.ring.is_some_and(|p| p.0 == id)
     }
 }
 pub struct Screen {
@@ -83,22 +86,11 @@ impl Screen {
             .map_err(err)?;
         Ok((g.width, g.height))
     }
-    pub fn prepare_panel(&self) -> Result<(), Error> {
-        self.conn
-            .composite_query_version(0, 4)
-            .map_err(err)?
-            .reply()
-            .map_err(err)?;
-        self.conn
-            .shape_query_version()
-            .map_err(err)?
-            .reply()
-            .map_err(err)?;
-        Ok(())
-    }
     pub fn grab(&self) -> Result<Frame, Error> {
         let (w, h) = self.size()?;
-        let overlay = self.overlay.lock().unwrap();
+        let own = self.own();
+        let mut overlay = self.overlay.lock().unwrap();
+        overlay.windows = own;
         let shot = self
             .conn
             .get_image(ImageFormat::Z_PIXMAP, self.root, 0, 0, w, h, u32::MAX)
@@ -109,15 +101,16 @@ impl Screen {
             return unable("unexpected X image stride");
         }
         let mut frame = Frame::new(w as usize, h as usize, shot.data).map_err(Error::Unable)?;
-        for (_, rect) in [overlay.panel, overlay.ring].into_iter().flatten() {
-            self.behind(&mut frame, *overlay, rect)?;
+        let excluded = overlay.clone();
+        for (_, rect) in excluded.windows.iter().chain(excluded.ring.iter()) {
+            self.behind(&mut frame, &excluded, *rect)?;
         }
         Ok(frame)
     }
 
     // Read live backing pixmaps under the floating window. Never unmap it to take a
     // picture: that would flash and cause another round of DAMAGE notifications.
-    fn behind(&self, frame: &mut Frame, excluded: Overlays, rect: Rectangle) -> Result<(), Error> {
+    fn behind(&self, frame: &mut Frame, excluded: &Overlays, rect: Rectangle) -> Result<(), Error> {
         let c = &self.conn;
         let left = i32::from(rect.x).max(0);
         let top = i32::from(rect.y).max(0);
@@ -224,29 +217,24 @@ impl Screen {
     }
 
     pub fn through<T>(&self, action: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
-        let overlay = self.overlay.lock().unwrap();
-        let Some((id, _)) = overlay.panel else {
-            return action();
-        };
-        self.conn
-            .shape_rectangles(
-                shape::SO::SET,
-                shape::SK::INPUT,
-                ClipOrdering::UNSORTED,
-                id,
-                0,
-                0,
-                &[],
-            )
-            .map_err(err)?
-            .check()
-            .map_err(err)?;
+        let own = self.own();
+        let mut overlay = self.overlay.lock().unwrap();
+        overlay.windows = own;
+        for &(id, _) in &overlay.windows {
+            self.conn
+                .shape_rectangles(shape::SO::SET, shape::SK::INPUT, ClipOrdering::UNSORTED, id, 0, 0, &[])
+                .map_err(err)?
+                .check()
+                .map_err(err)?;
+        }
         let result = action();
-        self.conn
-            .shape_mask(shape::SO::SET, shape::SK::INPUT, id, 0, 0, x11rb::NONE)
-            .map_err(err)?
-            .check()
-            .map_err(err)?;
+        for &(id, _) in &overlay.windows {
+            self.conn
+                .shape_mask(shape::SO::SET, shape::SK::INPUT, id, 0, 0, x11rb::NONE)
+                .map_err(err)?
+                .check()
+                .map_err(err)?;
+        }
         result
     }
     pub fn compose(&self, f: &Frame, width: usize) -> Frame {
@@ -274,6 +262,33 @@ impl Screen {
         } else {
             out
         }
+    }
+    /// The agent's own windows where they show, bottom to top: each of the screen's windows this process made (its
+    /// _NET_WM_PID), the frame a window manager put round one and all; and where each lies.
+    pub fn own(&self) -> Vec<(Window, Rectangle)> {
+        let Some(tops) = self.conn.query_tree(self.root).ok().and_then(|c| c.reply().ok()) else { return Vec::new() };
+        let me = std::process::id();
+        let pid = |w: Window| {
+            self.conn.get_property(false, w, self.atoms._NET_WM_PID, AtomEnum::CARDINAL, 0, 1).ok()
+        };
+        let read = |c: Option<x11rb::cookie::Cookie<'_, RustConnection, GetPropertyReply>>| {
+            c.and_then(|c| c.reply().ok()).and_then(|p| p.value32()?.next())
+        };
+        let asked: Vec<_> = tops.children.iter().map(|&w| (w, self.conn.get_window_attributes(w).ok(), pid(w))).collect();
+        let shown: Vec<(Window, Option<u32>)> = asked.into_iter()
+            .filter_map(|(w, a, p)| (a?.reply().ok()?.map_state == MapState::VIEWABLE).then(|| (w, read(p))))
+            .collect();
+        let framed = |w: Window| {           // a frame's own client window says whose it is
+            let held = self.conn.query_tree(w).ok().and_then(|c| c.reply().ok()).map(|t| t.children).unwrap_or_default();
+            held.into_iter().map(pid).collect::<Vec<_>>().into_iter().any(|c| read(c) == Some(me))
+        };
+        let mine: Vec<Window> = shown.into_iter()
+            .filter(|&(w, p)| p == Some(me) || (p.is_none() && framed(w))).map(|(w, _)| w).collect();
+        mine.into_iter().filter_map(|w| {
+            let g = self.conn.get_geometry(w).ok()?.reply().ok()?;
+            let border = 2 * g.border_width;
+            Some((w, Rectangle { x: g.x, y: g.y, width: g.width + border, height: g.height + border }))
+        }).collect()
     }
     fn prop(&self, w: Window, a: impl Into<Atom>) -> Option<GetPropertyReply> {
         self.conn
@@ -322,7 +337,7 @@ impl Screen {
         (format!("0x{w:08x}"), self.app(w))
     }
     pub fn windows(&self) -> Vec<Value> {
-        let excluded = *self.overlay.lock().unwrap();
+        let excluded = self.overlay.lock().unwrap().clone();
         let ids: Vec<u32> = self
             .prop(self.root, self.atoms._NET_CLIENT_LIST_STACKING)
             .and_then(|p| Some(p.value32()?.collect()))

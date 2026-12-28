@@ -1,0 +1,11 @@
+{
+ "host": {
+  "core": {
+   "running": false,
+   "lines": [
+    "Kalino stopped: another Kalino is already running",
+    "Close it, or quit Kalino from its menu"
+   ]
+  }
+ }
+}

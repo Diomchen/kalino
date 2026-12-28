@@ -20,6 +20,7 @@ kalino-judge = { path = "../judge" }
 kalino-models = { path = "../models" }
 kalino-planner = { path = "../planner" }
 kalino-voice = { path = "../voice" }
+kalino-wire = { path = "../wire" }
 getrandom = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }

@@ -5,6 +5,7 @@
 //! (the kalino program's hearing), through the proxy and with the certificates every request to a model goes by, so the
 //! voice never reaches the network itself.
 
+use kalino_wire::folder;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::env;
@@ -37,17 +38,13 @@ pub fn model(key: &str) -> Model {
     }
 }
 
-fn home() -> PathBuf {
-    env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default()
-}
-
 fn var(name: &str) -> Option<PathBuf> {
     env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
 /// The user's caches, where huggingface_hub keeps its own too: XDG_CACHE_HOME, else .cache in the home folder.
 fn caches() -> PathBuf {
-    var("XDG_CACHE_HOME").unwrap_or_else(|| home().join(".cache"))
+    var("XDG_CACHE_HOME").unwrap_or_else(|| folder::user_home().join(".cache"))
 }
 
 /// Hugging Face's cache of repos, found as huggingface_hub finds it.
@@ -58,14 +55,10 @@ pub fn hub() -> PathBuf {
     var("HF_HOME").unwrap_or_else(|| caches().join("huggingface")).join("hub")
 }
 
-/// The core's folder for what it keeps (data() in crates/base/src/places.rs).
-pub fn data() -> PathBuf {
-    var("XDG_DATA_HOME").unwrap_or_else(|| home().join(".local").join("share")).join("kalino")
-}
-
-/// The voice's folder for what it can make again: ONNX Runtime's library unpacked from the wheel's (onnx::unpack).
+/// The voice's folder for what it can make again, in Kalino's folder: ONNX Runtime's library unpacked from the
+/// package's (onnx::unpack).
 pub fn cache() -> PathBuf {
-    caches().join("kalino")
+    folder::kalino().join("cache")
 }
 
 impl Model {
@@ -109,9 +102,14 @@ fn short(s: &str) -> &str {
     &s[..s.len().min(7)]
 }
 
+/// The record of the files checked whole, in Kalino's folder: each file's size and time when its SHA-256 last matched.
+pub fn checked_record() -> PathBuf {
+    folder::kalino().join("checked.json")
+}
+
 /// Check the file against its SHA-256 unless the core's checked.json says it was checked as it is now.
 pub fn checked(path: &Path, sha: &str) -> Result<(), String> {
-    check(path, sha, &data().join("checked.json")).map_err(|e| e.to_string())
+    check(path, sha, &checked_record()).map_err(|e| e.to_string())
 }
 
 /// Why a file did not pass its check: it is not there (no file, or a name whose file is gone), it could not be read
@@ -138,7 +136,7 @@ pub fn check(path: &Path, sha: &str, record: &Path) -> Result<(), Unchecked> {
         std::io::ErrorKind::NotFound => Unchecked::Missing(e.to_string()),
         _ => Unchecked::Unread(format!("{}: {e}", at.display())),
     };
-    let real = plain(fs::canonicalize(path).map_err(|e| failed(path, e))?);
+    let real = folder::plain(fs::canonicalize(path).map_err(|e| failed(path, e))?);
     let meta = fs::metadata(&real).map_err(|e| failed(&real, e))?;
     let ns = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
     let mark = json!([meta.len(), ns as u64, sha]);
@@ -155,17 +153,6 @@ pub fn check(path: &Path, sha: &str, record: &Path) -> Result<(), Unchecked> {
     seen.insert(key, mark);
     let _ = write_private(record, &Value::Object(seen));      // not kept: checked again next time
     Ok(())
-}
-
-/// The path as Python resolves it: on Windows without the \\?\ that canonicalize puts in front, so the core and
-/// this keep the same mark for a file.
-fn plain(path: PathBuf) -> PathBuf {
-    let s = path.to_string_lossy();
-    match s.strip_prefix(r"\\?\") {
-        Some(rest) if rest.starts_with("UNC\\") => PathBuf::from(format!(r"\\{}", &rest[4..])),
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
-        _ => path,
-    }
 }
 
 /// A file's SHA-256, read whole.

@@ -1,0 +1,14 @@
+[package]
+name = "kalino-wire"
+edition = "2021"
+license = "Apache-2.0"
+description = "What the Kalino core and its agents both hold to: the wire, the routes, the actions, the controls' caps, the pictures and their squares, the languages file"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+png = "0.18"
+jpeg-encoder = "0.7"
+crc32fast = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+iana-time-zone = "0.1"
+sys-locale = "0.3"

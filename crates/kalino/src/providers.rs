@@ -12,7 +12,6 @@
 //! uses the one in use there.
 
 use kalino_base::lang::tr;
-use kalino_base::lexicon::unpriced_line;
 use kalino_base::vault;
 use kalino_base::{hosts, locks, places, py};
 use kalino_models::api::split;
@@ -20,7 +19,7 @@ use kalino_models::chat::APIS;
 use kalino_models::chatgpt::PLAN_SCOPE;
 use kalino_models::claude::URL as CLAUDE_URL;
 use kalino_models::server::qwen_form;
-use kalino_models::spend::{cap_of, prices_from, priced, priced_like, Prices};
+use kalino_models::spend::{cap_of, maker, price_table, priced, prices_from, Prices};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
@@ -29,7 +28,7 @@ pub type Cfg = Map<String, Value>;
 
 /// The settings file.
 pub fn providers_file() -> PathBuf {
-    places::config().join("providers.json")
+    places::kalino().join("providers.json")
 }
 
 // ---------------------------------------------------------------------------------------------- the secrets
@@ -58,6 +57,12 @@ pub struct Field {
 pub const KEY: Field = Field { name: "key", title: "API key", secret: true, optional: false };
 pub const MODEL: Field = Field { name: "model", title: "Model", secret: false, optional: false };
 pub const CAP: Field = Field { name: "cap", title: "Spending cap (USD)", secret: false, optional: false };
+/// A paid API's model's prices, asked for where Kalino has none (priced_by_user); kept in the price file by the model's
+/// name (spend's keep_prices), never in the settings file.
+pub const PRICES: [Field; 2] = [
+    Field { name: "input_price", title: "Input price (USD per 1M tokens)", secret: false, optional: true },
+    Field { name: "output_price", title: "Output price (USD per 1M tokens)", secret: false, optional: true },
+];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Provider {
@@ -140,15 +145,18 @@ fn is_built_in(name: &str) -> bool {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsError(pub String);
 
-/// The settings file as written; {} when there is none.
+/// The settings file as written; {} when there is none. One that is no JSON is said so; one the system does not let
+/// this user read (a file an administrator's session wrote, say), so.
 pub fn settings(store: &Path) -> Result<Cfg, SettingsError> {
     let file = store.display().to_string();
     match places::read_private(store) {
         Ok(Value::Object(m)) => Ok(m),
         Ok(_) => Err(SettingsError(tr("{file} holds no table of settings: fix it, or move it away to start over",
                                       &[("file", &file)]))),
-        Err(e) => Err(SettingsError(tr("{file} is not valid JSON ({error}): fix it, or move it away to start over",
-                                       &[("file", &file), ("error", &e.to_string())]))),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(SettingsError(tr(
+            "{file} is not valid JSON ({error}): fix it, or move it away to start over",
+            &[("file", &file), ("error", &e.to_string())]))),
+        Err(e) => Err(SettingsError(tr("Cannot read {file}: {error}", &[("file", &file), ("error", &e.to_string())]))),
     }
 }
 
@@ -212,6 +220,16 @@ fn defined_one(name: &str, d: &Value) -> Result<Provider, String> {
 
 /// Providers by name, in their order.
 pub type Catalog = Vec<(String, Provider)>;
+
+/// What the user hears of an API the settings define and that is left out (defined's), and why.
+pub fn left_out_line(store: &Path, why: &str) -> String {
+    tr("Left out of {file}: {why}", &[("file", &store.display().to_string()), ("why", why)])
+}
+
+/// What the user hears where no provider has the name asked for, with the names there are.
+pub fn no_provider_line(name: &str, names: &[String]) -> String {
+    tr("No provider is named {name}: one of {names}", &[("name", name), ("names", &names.join(", "))])
+}
 
 /// The APIs the user defined, and what is wrong with each one left out ("<name>: <why>").
 pub fn defined(store: &Path) -> Result<(Catalog, Vec<String>), SettingsError> {
@@ -301,7 +319,7 @@ pub fn api_url(kind: &str, cfg: &Cfg, store: &Path) -> Result<String, SettingsEr
 /// http to another computer for what it is.
 pub fn goes_to(kind: &str, cfg: &Cfg, store: &Path) -> Result<String, SettingsError> {
     if kind == "chatgpt" {
-        return Ok(tr("OpenAI (your ChatGPT plan)", &[]));
+        return Ok(tr("ChatGPT plan", &[]));
     }
     let url = if kind == "server" { value(cfg, "url") } else { api_url(kind, cfg, store)? };
     let title = tr(&provider(kind, store)?.map(|b| b.title).unwrap_or_default(), &[]);
@@ -314,15 +332,15 @@ pub fn goes_to(kind: &str, cfg: &Cfg, store: &Path) -> Result<String, SettingsEr
     let host = name.clone().unwrap_or_else(|| url.clone()) + &port;
     let local = hosts::here(name.as_deref().unwrap_or(""));
     let where_ = if local {
-        tr("{host} on this computer", &[("host", &host)])
+        tr("{host} (this computer)", &[("host", &host)])
     } else if kind == "server" || Some(title.as_str()) == name.as_deref() {
         host.clone()
     } else if official(kind).is_some() {
-        tr("{host}, the address set for {provider}", &[("host", &host), ("provider", &title)])
+        host.clone()
     } else {
         format!("{title} ({host})")
     };
-    Ok(if local || at.scheme != "http" { where_ } else { tr("{where} (over http, not encrypted)", &[("where", &where_)]) })
+    Ok(if local || at.scheme != "http" { where_ } else { tr("{where} (not encrypted)", &[("where", &where_)]) })
 }
 
 /// Seconds an API may take to list its models.
@@ -600,21 +618,37 @@ pub fn signed_in(plan_store: &Path) -> bool {
     g.get("access_token").is_some_and(py::truthy) && scoped
 }
 
+/// Words in a model's name that say it does something besides reading the screen and answering in words (speech,
+/// pictures made, embeddings and the like).
+const NOT_CHAT: [&str; 9] = ["audio", "embedding", "image", "live", "moderation", "realtime", "search", "transcribe", "tts"];
+
+/// The models of a paid API's list the user may pick from, in its order: those Kalino has prices for first, then
+/// those of the same makers it has none for (counted at their maker's highest), less those that do something else.
+pub fn offered(models: Vec<String>) -> Vec<String> {
+    let table = price_table();
+    let (known, rest): (Vec<String>, Vec<String>) = models.into_iter().partition(|m| table.iter().any(|(n, _)| n == m));
+    let makers: Vec<&str> = table.iter().map(|(n, _)| maker(n)).collect();
+    known.into_iter().chain(rest.into_iter().filter(|m| makers.contains(&maker(m)) && !NOT_CHAT.iter().any(|w| m.contains(w))))
+        .collect()
+}
+
+/// The price fields a paid API's `model` asks for: both where Kalino has no prices for it (its spending counted at the
+/// highest meanwhile), none where it has, or for any other provider.
+pub fn priced_by_user(kind: &str, model: &str) -> &'static [Field] {
+    if PAID.contains(&kind) && !model.is_empty() && !priced(model) { &PRICES } else { &[] }
+}
+
 /// What is wrong with a value for one of a provider's fields, in words; empty when nothing is. A key with a space, a
-/// line break or a letter no key has in it, a spending cap that is no sum in US dollars, or a paid API's model with no
-/// prices here (its calls could not be kept under the cap).
-pub fn wrong(kind: &str, field: &str, value: &str) -> String {
+/// line break or a letter no key has in it, or a spending cap or a price that is no sum in US dollars.
+pub fn wrong(field: &str, value: &str) -> String {
     if value.is_empty() {
         return String::new();
     }
     if field == "key" && !value.chars().all(|c| ('!'..='~').contains(&c)) {
-        return tr("That key has a space, a line break or the like in it. Copy it again.", &[]);
+        return tr("Invalid key", &[]);
     }
-    if field == "cap" && cap_of(value).is_err() {
-        return tr("The spending cap is a sum in US dollars, such as 5; {given} is not one", &[("given", value)]);
-    }
-    if field == "model" && PAID.contains(&kind) && !priced(value) {
-        return unpriced_line(value, &priced_like(value));
+    if (field == "cap" || PRICES.iter().any(|f| f.name == field)) && cap_of(value).is_err() {
+        return tr("Enter an amount in US dollars", &[]);
     }
     String::new()
 }
@@ -625,7 +659,7 @@ pub fn gaps(kind: &str, cfg: &Cfg, plan_store: &Path, store: &Path) -> Result<Ve
     let Some(b) = provider(kind, store)? else { return Ok(Vec::new()) };
     let mut out: Vec<String> = b.fields.iter().filter(|f| {
         let given = cfg.get(f.name).is_some_and(py::truthy);
-        (!f.optional && !given) || !wrong(kind, f.name, &if given { value(cfg, f.name) } else { String::new() }).is_empty()
+        (!f.optional && !given) || !wrong(f.name, &if given { value(cfg, f.name) } else { String::new() }).is_empty()
     }).map(|f| f.name.to_string()).collect();
     if kind == "chatgpt" && !signed_in(plan_store) {
         out.insert(0, "login".into());

@@ -1,0 +1,8 @@
+{
+ "kind": "set",
+ "provider": "deepseek",
+ "set": {
+  "key": "sk-example",
+  "cap": "5"
+ }
+}

@@ -1,11 +1,13 @@
-use crate::access::{self, Access, Near};
+use crate::access::{self, Access, Acted, Near};
 use crate::apps;
 use crate::audio;
 use crate::control::Control;
 use crate::input;
+use crate::marks::Marks;
 use crate::screen::Screen;
 use kalino_agent_core::{
     action::Action,
+    app::App,
     controls,
     desktop::Desktop,
     frame::Frame,
@@ -16,14 +18,15 @@ use kalino_agent_core::{
 };
 use serde_json::{json, Value};
 use std::process::{Command, Stdio};
-use std::sync::{atomic::Ordering::SeqCst, Arc};
+use std::sync::{atomic::Ordering::SeqCst, Arc, OnceLock};
 use std::time::Duration;
 
 pub struct Linux {
     pub screen: Arc<Screen>,
-    pub panel: crate::panel::Panel,
+    pub marks: Marks,
     pub control: Arc<Control>,
     pub access: Access,
+    pub app: OnceLock<Arc<App>>,         // the window's side, where the agent has its window
 }
 impl Desktop for Linux {
     fn generation(&self) -> u64 {
@@ -45,6 +48,9 @@ impl Desktop for Linux {
         self.screen.grab()
     }
     fn perform(&self, a: &Action) -> Result<(), Error> {
+        if !a.target.is_empty() && matches!(a.kind.as_str(), "click" | "type" | "press" | "select" | "set_value") {
+            return self.by_ref(a);
+        }
         let mut lent = self.control.action.lock().unwrap();
         let mut run = || input::perform(a, &self.control, &mut lent, &self.screen);
         let r = match a.kind.as_str() {
@@ -59,7 +65,7 @@ impl Desktop for Linux {
         if r.is_err() {
             self.control.release_all()
         } else if a.kind == "click" {
-            self.panel.click(a.point());
+            self.marks.click(a.point());
         }
         r
     }
@@ -75,8 +81,24 @@ impl Desktop for Linux {
     fn focus(&self) -> (String, String) {
         self.screen.focus()
     }
-    fn elements(&self) -> Vec<Value> {
-        vec![]
+    fn reads_elements(&self) -> bool {
+        true
+    }
+    /// The focused window's controls, with its app's open menus and popups, read through AT-SPI as the walk of
+    /// kalino_agent_core::controls reads them (Access::elements); nothing where the window cannot be told apart by
+    /// its title, as for GET /near.
+    fn elements(&self) -> (Vec<Value>, bool) {
+        let windows = self.windows();
+        let Some(window) = self.focused(&windows) else {
+            return (Vec::new(), false);
+        };
+        let title = window["title"].as_str().unwrap_or_default();
+        if title.is_empty() || windows.iter().filter(|w| w["title"] == title).count() != 1 {
+            return (Vec::new(), false);
+        }
+        let (sw, sh, _) = self.screen();
+        let middle = |p: &str, l: &str| (window[p].as_i64().unwrap_or(0) + window[l].as_i64().unwrap_or(0) / 2) as i32;
+        self.access.elements((middle("x", "w"), middle("y", "h"), title), (sw, sh), &|x, y, t| lands(&windows, x, y, t))
     }
     fn reads_controls(&self) -> bool {
         true
@@ -96,12 +118,7 @@ impl Desktop for Linux {
         let empty = || Some(json!({"near":[],"ms":0}));
         let whole = controls::covers(x.into(), y.into(), reach.into(), sw, sh);
         let found = if whole {
-            // the focused window; where that is none listed (a popup of its own has the focus),
-            // the frontmost one
-            let (focused, _) = self.focus();
-            let theirs = |w: &&Value| w["pid"].as_u64() != Some(std::process::id().into());
-            let listed = windows.iter().filter(theirs);
-            listed.clone().find(|w| w["id"] == focused.as_str()).or_else(|| listed.clone().next())
+            self.focused(&windows)
         } else {
             front(&windows, x, y)
         };
@@ -159,7 +176,9 @@ impl Desktop for Linux {
         )
     }
     fn show(&self, what: &Json) {
-        self.panel.show(what)
+        if let Some(app) = self.app.get() {
+            app.show(what)
+        }
     }
     fn open(&self, url: &str) -> bool {
         Command::new("xdg-open").arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
@@ -178,10 +197,54 @@ impl Desktop for Linux {
     }
 }
 
+impl Linux {
+    /// The focused window; where that is none listed (a popup of its own has the focus), the frontmost one; never one
+    /// of the agent's own.
+    fn focused<'w>(&self, windows: &'w [Value]) -> Option<&'w Value> {
+        let (focused, _) = self.focus();
+        let listed = windows.iter().filter(|w| !mine(w));
+        listed.clone().find(|w| w["id"] == focused.as_str()).or_else(|| listed.clone().next())
+    }
+
+    /// An action on a control of the list, found again by its ref (the action's target, Access::act): a click where
+    /// it shows (a press, a select or typing that AT-SPI cannot do there clicks it too, plainly), or what AT-SPI does
+    /// to it; typing then goes where the keyboard is.
+    fn by_ref(&self, a: &Action) -> Result<(), Error> {
+        let windows = self.windows();
+        let (sw, sh, _) = self.screen();
+        if let Acted::At(x, y) = self.access.act(a, (sw, sh), &|x, y, t| lands(&windows, x, y, t))? {
+            let mut click = Action::new("click", "", if a.kind == "click" { a.args.clone() } else { Json::new() });
+            click.args.insert("x".into(), json!(x.round()));
+            click.args.insert("y".into(), json!(y.round()));
+            click.window = a.window.clone();
+            self.perform(&click)?;
+        }
+        if a.kind == "type" {
+            let mut typing = a.clone();
+            typing.target.clear();
+            return self.perform(&typing);
+        }
+        Ok(())
+    }
+}
+
+/// Whether a window is one of the agent's own.
+fn mine(w: &&Value) -> bool {
+    w["pid"].as_u64() == Some(std::process::id().into())
+}
+
+/// Whether a click at (x, y) lands in the window of that title: the first window there, front to back, the agent's own
+/// looked through (a click goes through them).
+fn lands(windows: &[Value], x: f64, y: f64, title: &str) -> bool {
+    windows.iter().filter(|w| !mine(w)).find(|w| holds(w, x as i64, y as i64)).map_or(false, |w| w["title"] == title)
+}
+
 fn front(windows: &[Value], x: i32, y: i32) -> Option<&Value> {
-    windows.iter().find(|w| {
-        let pos = |k: &str| w[k].as_i64().unwrap_or(0);
-        (pos("x")..pos("x") + pos("w")).contains(&(x as i64))
-            && (pos("y")..pos("y") + pos("h")).contains(&(y as i64))
-    })
+    windows.iter().find(|w| holds(w, x.into(), y.into()))
+}
+
+/// Whether a window's box holds the point (x, y).
+fn holds(w: &Value, x: i64, y: i64) -> bool {
+    let pos = |k: &str| w[k].as_i64().unwrap_or(0);
+    (pos("x")..pos("x") + pos("w")).contains(&x) && (pos("y")..pos("y") + pos("h")).contains(&y)
 }

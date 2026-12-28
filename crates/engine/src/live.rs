@@ -30,15 +30,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use kalino_base::exceptions::Exception;
 use kalino_base::hosts::nearby;
 use kalino_base::json;
-use kalino_base::lang::tr;
+use kalino_base::lang::{self, tr};
 use kalino_base::lexicon::{self as lx, Trouble, Who};
 use kalino_base::protocol::{
     in_place, step_parts, Action, CancelPlan, Record, Words, CheckDone, CheckTalk, CheckYes, Control, Decision, DoneChecked, Effect,
     Element, Event, Executed, Json, Num, Observation, Observed, Overlay, Plan, Planned, Screen, Settled, Show, Start, Step,
     TalkChecked, Timer, Typed, YesChecked, CHANGED_UNDER, NAMED_GONE, NAMED_NOWHERE, NAMED_UNREAD, OFF_SCREEN, RAN_IN_PART,
 };
-use kalino_base::protocol::{named_as, waited, window_at, Began, Window, NAMED_COVERED, NO_TARGET, PRESSES};
-use kalino_desktop::drive::Desktop;
+use kalino_base::protocol::{named_as, waited, window_at, Began, Window, NAMED_COVERED, NO_TARGET};
+use kalino_base::protocol::{APP_CHANGED, CAME, CONTROL, NOT_COME, NO_CONTROL, REF, ROLE, UNTIL};
+use kalino_desktop::drive::{Desktop, STALE};
 use kalino_judge::aim::{aim, found, found_in_window, other_than, reads_as, Found, Reading, REACH, REACH_BUDGET,
                         WINDOW_BUDGET};
 use kalino_judge::gate::{admit, GateState};
@@ -46,7 +47,8 @@ use kalino_judge::safety::{delete_key, edits_entry, for_deleting_alone, framed, 
                             KEYPAD_REACH, SAME_POINT};
 use kalino_judge::watch;
 use kalino_models::systemone::SystemOne;
-use kalino_planner::brief::{Failed, Planner};
+use kalino_planner::brief::{role_words, Failed, Planner};
+use kalino_wire::action::PRESSES;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -655,6 +657,8 @@ pub struct Shared {
     pads: Mutex<Vec<((f64, f64), Vec<Element>)>>,
     pressing: Mutex<f64>,              // until when (seconds of the run) a step's own keys may come in as typed
     hand_at: Mutex<f64>,               // when the user's pointer last moved
+    /// the presses of Esc the run counts on from (escapes_from), where it is given them as it begins
+    escapes_from: Mutex<Option<(i64, i64)>>,
     words_at: Mutex<f64>,              // when words of the user's last came
     over: AtomicBool,
     interrupted: AtomicBool,           // Ctrl-C: the run ends as Esc ends a request, at the next tick
@@ -672,13 +676,15 @@ pub struct Shared {
     hand: AtomicUsize,
     look: bool,
     enter: bool,
+    window: bool,
     /// a reply's actions run as they are read (Setup.stream_acts), and a batch goes blind where it may (Setup.blind)
     stream_acts: bool,
     blind: bool,
     /// the last step went blind (the screen not let come to rest after it), for the streamed action after it
     unrested: AtomicBool,
-    /// the window a streamed batch's keys go to, more of its reply to follow, as its last action left it (held_from)
-    front: Mutex<Option<String>>,
+    /// the window a streamed batch's keys go to, more of its reply to follow, as its last action left it (held_from),
+    /// and whether a wait for a control found that control there (its later clicks go there too: run_action)
+    front: Mutex<Option<(String, bool)>>,
     /// when the last step of a streamed batch went out, more of its reply to follow: a wait right after it counts from
     /// then (sit_out)
     sent: Mutex<Option<f64>>,
@@ -692,6 +698,17 @@ pub struct Shared {
     hand_rest: Mutex<f64>,             // HAND_REST, but where a stand-in hand moves faster
     watched: AtomicUsize,              // steps the watcher has looked after
     before: Mutex<String>,             // the screen it saw last, as a data URL
+    acts: Mutex<Acts>,                 // the actions of one kind in a row, one line in the conversation (act)
+    chatted: Mutex<String>,            // the key of the conversation's last line ("" for one with none)
+}
+
+/// Actions of one kind in a row, as the conversation shows them: one line under `key`, `said` and how many.
+#[derive(Default)]
+struct Acts {
+    key: String,
+    said: String,
+    count: usize,
+    serial: u64,
 }
 
 impl Shared {
@@ -807,7 +824,7 @@ impl Shared {
     pub fn use_planner(&self, planner: Arc<dyn Planner>, name: &str) {
         *lock(&self.swap) = Some((planner, name.to_string()));
         if !name.is_empty() {
-            self.view.note(&tr("The model is now {name}, from the next request on", &[("name", name)]));
+            self.view.note(&lx::model_now_line(name));
         }
     }
 
@@ -877,8 +894,28 @@ impl Shared {
     /// A line in the conversation panel of a desktop that shows one.
     fn chat(&self, who: &str, text: &str, key: &str, detail: &str, tone: &str) {
         if !text.is_empty() && self.serves("chat") {
+            *lock(&self.chatted) = key.to_string();
             self.desktop.chat(who, text, key, detail, tone);
         }
+    }
+
+    /// An action, in the conversation as the assistant's step: one after another of the same kind (a drawing's clicks)
+    /// are one line, rewritten with how many there are and the label of the last under it, until another line of the
+    /// conversation comes between.
+    fn act(&self, said: &str, label: &str) {
+        let (text, key, detail) = {
+            let mut a = lock(&self.acts);
+            let goes_on = a.count > 0 && a.said == said && *lock(&self.chatted) == a.key;
+            if !goes_on {
+                let serial = a.serial + 1;
+                *a = Acts { key: format!("{}-acts-{serial}", self.mark), said: said.to_string(), serial,
+                            ..Acts::default() };
+            }
+            a.count += 1;
+            let text = if a.count == 1 { said.to_string() } else { format!("{said} ×{}", a.count) };
+            (text, a.key.clone(), if label == said { String::new() } else { label.to_string() })
+        };
+        self.chat("assistant", &text, &key, &detail, "");
     }
 
     /// The user's words, typed, wherever they are shown.
@@ -1247,7 +1284,8 @@ impl Shared {
                 });
                 tel.long = None;
             }
-            tel.wrote.remove(&req.request);
+            // what it wrote stays until the core has its decision (answered), in the main loop: taken out here, a tick
+            // between the two drew "Thinking" while the reply's action was about to run
             tel.back.insert(req.request.clone());
         }
         if let Some(last) = lock(&self.steps).last_mut() {
@@ -1319,7 +1357,7 @@ impl Shared {
         let words = transcript.last().map(|w| w.text.clone()).unwrap_or_default();
         let read = match desk(|| self.desktop.observe(&request, t)) {
             Ok(observation) => {
-                let req = Plan { request: request.clone(), version, transcript, observation, history, partial: false, first,
+                let req = Plan { request: request.clone(), version, transcript, observation, history, partial: false, held: false, first,
                                  unfinished, since: Default::default() };
                 model(|| self.planner().prefill(&req)).map_err(|f| format!("{}: {f}", f.kind()))
             }
@@ -1512,7 +1550,10 @@ impl Shared {
         lock(&self.pads).clear();
         // the window the batch's keys go to (held_from): a streamed batch's from the action before, the planned one
         // for a batch's first action (not one an earlier batch left)
-        let mut target = lock(&self.front).take().filter(|_| after > 0).unwrap_or_else(|| a.window.clone());
+        // and whether a wait for a control found it there: a later click goes there as well, the dialog that control is
+        // in having come up as the batch asked
+        let (mut target, mut came) = lock(&self.front).take().filter(|_| after > 0)
+            .unwrap_or_else(|| (a.window.clone(), false));
         // when the step before went out, for a wait right after it (sit_out): a streamed batch's from the action before
         let mut sent = lock(&self.sent).take().filter(|_| after > 0);
         let why = self.admitted(a, after > 0);
@@ -1531,10 +1572,32 @@ impl Shared {
         let a = match aimed {
             Some(moved) => {
                 seen = self.controls(&moved);
-                if let Some(why) = covered(a, &moved, seen.as_deref(), after) {
+                let mut why = covered(a, &moved, seen.as_deref(), after);
+                let mut aimed = Some(moved);
+                // what is at the point of the thing of its name may be moving still (a page scrolled or loading, the
+                // model having seen it as it was): read again as the screen comes to rest, as a later click's name is
+                // looked for (BLIND_LOOK, at most BLIND_REST seconds, until what is read there holds still)
+                let (until, mut still) = (self.now() + BLIND_REST, 0);
+                while why.is_some() && still < HELD_STILL && self.now() < until {
+                    self.clock.sleep(BLIND_LOOK);
+                    let gate = self.admitted(a, after > 0);
+                    if !gate.is_empty() {
+                        return ("rejected".into(), gate, None);
+                    }
+                    let at = self.controls(a);
+                    let Ok(again) = self.aimed(a, at.as_deref(), after) else { break };
+                    let read = match &again {
+                        Some(moved) => self.controls(moved),
+                        None => at,
+                    };
+                    still = if read == seen { still + 1 } else { 0 };
+                    why = again.as_ref().and_then(|moved| covered(a, moved, read.as_deref(), after));
+                    (seen, aimed) = (read, again);
+                }
+                if let Some(why) = why {
                     return ("failed".into(), why, None);
                 }
-                moved
+                aimed.unwrap_or_else(|| a.clone())
             }
             None => a.clone(),
         };
@@ -1556,6 +1619,14 @@ impl Shared {
             let (kind, args) = &parts[n];
             let mut r = Action { kind: kind.clone(), args: args.clone(), ..a.clone() };
             let at = after + n;                         // its place in the batch
+            if came && kind == "click" {
+                r.window = target.clone();              // into the window a wait for a control found it in
+            }
+            if let Some(number) = args.get(CONTROL).filter(|_| kind == "click") {    // one the planner did not find
+                (status, reason) = ("failed".into(), NO_CONTROL.replace("{n}", &(at + 1).to_string())
+                    .replace("{control}", &number.to_string()));
+                break;
+            }
             if kind == "click" && point(args).is_none() && named_as(args).is_none() {
                 (status, reason) = ("failed".into(), NO_TARGET.replace("{n}", &(at + 1).to_string()));
                 break;
@@ -1609,7 +1680,7 @@ impl Shared {
             };
             let changed = |now: &Vec<String>| -> Option<String> {
                 let before = self.whys(&r, seen.as_ref()?.get(n).cloned().flatten().as_deref());
-                let said = if now.is_empty() { "nothing to ask about".to_string() } else { now.join(&tr(", ", &[])) };
+                let said = if now.is_empty() { "nothing to ask about".to_string() } else { lang::listed(now) };
                 (*now != before).then(|| CHANGED_UNDER.replace("{n}", &(at + 1).to_string()).replace("{why}", &said))
             };
             if let Some(why) = now_whys.as_ref().and_then(changed).or_else(|| named.clone().err())
@@ -1624,31 +1695,63 @@ impl Shared {
             if PRESSES.contains(&kind.as_str()) {
                 r.window = target.clone();              // the agent presses its keys only with that window in front
             }
-            let ran = if kind == "wait" {
+            let until = args.get(UNTIL).map_or(String::new(), |u| u.as_str().unwrap_or("").trim().to_string());
+            let ran = if kind == "wait" && !until.is_empty() && held.is_empty() {
+                let (seconds, since) = (wait_of(args), sent.take().unwrap_or_else(|| self.now()));
+                let role = args.get(ROLE).and_then(Value::as_str).unwrap_or("").trim().to_string();
+                let (status, why, found) = caught(|| self.wait_for(&r, seconds, since, &until, &role))
+                    .unwrap_or_else(|words| ("failed".into(), format!("{PANIC}: {words}"), None));
+                if let Some(window) = found {
+                    (target, came) = (window, true);
+                }
+                (status, why)
+            } else if kind == "wait" {
                 let (seconds, since) = (wait_of(args), sent.take().unwrap_or_else(|| self.now()));
                 caught(|| if held.is_empty() { self.sit_out(&r, seconds, WAIT_PIECE, since) } else { self.hold(&r, seconds) })
                     .unwrap_or_else(|words| ("failed".into(), format!("{PANIC}: {words}")))
-            } else if then.is_none() && self.look && !more {
-                match desk(|| self.desktop.execute_look(&r, &format!("{}-look", a.action_id), self.now())) {
-                    Ok((outcome, seen_look)) => {
-                        look = seen_look;
-                        outcome
-                    }
-                    Err(ex) => ("failed".into(), ex.to_string()),
-                }
             } else {
-                let blind = then.is_some_and(|(next, with)| self.blind && in_place(kind, args)
-                                                  && goes_blind(next, with, self.serves("near")));
-                let rest = !blind && (then.is_none() || !in_place(kind, args)
-                                      || (then.is_some_and(|t| t.0 == "click") && seen.is_some()));
-                sent = Some(self.now());
-                let got = desk(|| self.desktop.execute(&r, rest)).unwrap_or_else(|ex| ("failed".into(), ex.to_string()));
-                if !rest && then.is_some_and(|t| t.0 == "keys") && kind == "keys" {
-                    self.clock.sleep(KEY_PACE);
+                // a control of the list beside the screenshot, by its ref (the planner's found_controls): the agent
+                // clicks it where it is now; one the agent no longer knows goes once more without it, by its name at
+                // the point the list gave
+                let by_ref = r.args.shift_remove(REF).and_then(|v| v.as_str().map(str::to_string))
+                    .filter(|t| !t.is_empty());
+                if let Some(control) = &by_ref {
+                    r.target = control.clone();
                 }
-                rested = !blind;
-                self.unrested.store(blind, Ordering::SeqCst);
-                got
+                loop {
+                    let got = if then.is_none() && self.look && !more {
+                        match desk(|| self.desktop.execute_look(&r, &format!("{}-look", a.action_id), self.now())) {
+                            Ok((outcome, seen_look)) => {
+                                look = seen_look;
+                                outcome
+                            }
+                            Err(ex) => ("failed".into(), ex.to_string()),
+                        }
+                    } else {
+                        let blind = then.is_some_and(|(next, with)| self.blind && in_place(kind, args)
+                                                          && goes_blind(next, with, self.serves("near")));
+                        let rest = !blind && (then.is_none() || !in_place(kind, args)
+                                              || (then.is_some_and(|t| t.0 == "click") && seen.is_some()));
+                        sent = Some(self.now());
+                        let got = desk(|| self.desktop.execute(&r, rest))
+                            .unwrap_or_else(|ex| ("failed".into(), ex.to_string()));
+                        if !rest && then.is_some_and(|t| t.0 == "keys") && kind == "keys" {
+                            self.clock.sleep(KEY_PACE);
+                        }
+                        rested = !blind;
+                        self.unrested.store(blind, Ordering::SeqCst);
+                        got
+                    };
+                    if got.0 != STALE {
+                        break got;
+                    }
+                    if by_ref.is_none() || r.target.is_empty() {       // nothing else to go by: it failed
+                        break ("failed".into(), got.1);
+                    }
+                    self.log(Who::RUNTIME, &format!("{}: the agent no longer knows {}, so the click goes by its name",
+                                                    a.action_id, r.target), true, &[]);
+                    r.target.clear();
+                }
             };
             (status, reason) = ran;
             if status != "done" {
@@ -1675,8 +1778,13 @@ impl Shared {
                 *lock(&self.placed) = Some(at);
             }
             if let Some((_, up)) = LETS_GO.iter().find(|(d, _)| d == kind) {
-                // let go wherever the focus went: a release names no window, and the agent checks none for it
-                held.push(Action { kind: up.to_string(), window: String::new(), ..r.clone() });
+                // let go wherever the focus went: a release names no window, and the agent checks none for it; and
+                // where the pointer is: a stroke cut short ends there (until 12-28 the button came up at the point it
+                // went down, and a drawing got a straight line back to where the stroke began)
+                let mut args = r.args.clone();
+                args.shift_remove("x");
+                args.shift_remove("y");
+                held.push(Action { kind: up.to_string(), window: String::new(), args, ..r.clone() });
             } else if !held.is_empty() && LETS_GO.iter().any(|(_, u)| u == kind) {
                 held.pop();
             }
@@ -1685,7 +1793,7 @@ impl Shared {
         if status == "done" {
             reason = told.join(" ");
             if more {
-                *lock(&self.front) = Some(target);
+                *lock(&self.front) = Some((target, came));
                 *lock(&self.sent) = sent;
             }
         } else {
@@ -1723,6 +1831,49 @@ impl Shared {
             self.clock.sleep(left.min(piece));
         }
         ("done".into(), if seconds > 0.0 { waited(self.now() - t) } else { String::new() })
+    }
+
+    /// A wait for a control (its UNTIL, of its ROLE where it gives one, in the list's words): the controls the agent
+    /// reads in the window in front, every BLIND_LOOK seconds from `since` (the step before it went out), no picture
+    /// taken and the model asked nothing, until one is there called what UNTIL reads as (judge's reads_as): done, with
+    /// how long that took (CAME), and the window it is in; failed once `seconds` have passed without one (NOT_COME),
+    /// and at once when another app comes in front meanwhile (APP_CHANGED). A stop, a pause or new words end it as
+    /// they end any wait (sit_out). A desktop that reads no controls waits the seconds.
+    fn wait_for(&self, r: &Action, seconds: f64, since: f64, until: &str, role: &str)
+                -> (String, String, Option<String>) {
+        let name = serde_json::to_string(until).unwrap_or_default();       // in quotes, as the model hears it
+        let mut app: Option<String> = None;
+        loop {
+            if !self.admitted(r, true).is_empty() {
+                return ("done".into(), waited(self.now() - since), None);
+            }
+            let read = match desk(|| self.desktop.elements()) {
+                Ok(Some(read)) => read,
+                Ok(None) => {
+                    let (status, why) = self.sit_out(r, seconds, WAIT_PIECE, since);
+                    return (status, why, None);
+                }
+                Err(ex) => return ("failed".into(), ex.to_string(), None),
+            };
+            let took = self.now() - since;
+            let there = read.elements.iter().any(|e| {
+                let called = Element { label: e.called().to_string(), ..Element::default() };
+                reads_as(until, &called) && (role.is_empty() || role_words(&e.role).eq_ignore_ascii_case(role))
+            });
+            if there {
+                let said = CAME.replace("{name}", &name).replace("{seconds}", &format!("{took:.1}"));
+                return ("done".into(), said, Some(read.focused).filter(|w| !w.is_empty()));
+            }
+            let front = app.get_or_insert_with(|| read.frontmost.clone());
+            if !front.is_empty() && !read.frontmost.is_empty() && read.frontmost != *front {
+                return ("failed".into(), APP_CHANGED.replace("{app}", &read.frontmost).replace("{name}", &name), None);
+            }
+            if took >= seconds {
+                let said = NOT_COME.replace("{name}", &name).replace("{seconds}", &format!("{seconds:.1}"));
+                return ("failed".into(), said, None);
+            }
+            self.clock.sleep(BLIND_LOOK.min(since + seconds - self.now()).max(0.0));
+        }
     }
 
     /// Whether a later click of a batch still has the control it names where it goes, once the steps before it ran and
@@ -1770,8 +1921,8 @@ impl Shared {
     /// nothing near a point read at all (a blind step goes on at once there: names cannot tell when it is there).
     fn resolved(&self, id: &str, args: &Json, name: &str, under: &[Element], n: usize)
                 -> (Result<Option<(i64, i64)>, String>, bool) {
-        use kalino_base::protocol::{named_several, named_why, window_reach, NAMED_SEVERAL, NAMED_SEVERAL_NO_POINT,
-                                    NAMED_UNSURE, NO_POINT};
+        use kalino_base::protocol::{named_several, named_why, NAMED_SEVERAL, NAMED_SEVERAL_NO_POINT, NAMED_UNSURE};
+        use kalino_wire::controls::{window_reach, NO_POINT};
         let given = point(args);
         let screen = lock(&self.screen).clone();
         let Some(screen) = screen.filter(|_| self.serves("near")) else {
@@ -2061,7 +2212,7 @@ impl Shared {
                 }
             }
         }
-        let why = whys.join(&tr(", ", &[]));
+        let why = lang::listed(&whys);
         if why.is_empty() || self.yes(a, &why, on, seen) { String::new() } else { why }
     }
 
@@ -2247,11 +2398,23 @@ impl Shared {
         }
     }
 
+    /// The presses of Esc (and of Esc twice) the run counts on from: those its window's menu counted as the run took
+    /// over what was typed before it began (menu's attach), which a stop before the run cancelled. Those after them
+    /// are stops the run's own; without them, the run counts on from the first it reads.
+    pub fn escapes_from(&self, seen: Option<(i64, i64)>) {
+        *lock(&self.escapes_from) = seen;
+    }
+
     /// The user pressed Esc: the gate shuts at once and the request under way stops; twice in quick succession
     /// pauses the whole session.
     fn watch_esc(self: &Arc<Self>) {
         let got = caught(|| -> Result<(), Fell> {
-            let Some(mut got) = self.poll(|after| self.desktop.user_escapes(after), -1)? else { return Ok(()) };
+            let given = lock(&self.escapes_from).take();
+            let first = match given {
+                Some(seen) => Some(seen),
+                None => self.poll(|after| self.desktop.user_escapes(after), -1)?,
+            };
+            let Some(mut got) = first else { return Ok(()) };
             while !self.over.load(Ordering::SeqCst) {
                 let (seen, twice) = got;
                 let Some(now) = self.poll(|after| self.desktop.user_escapes(after), seen)? else { return Ok(()) };
@@ -2277,31 +2440,40 @@ impl Shared {
         }
     }
 
-    /// What is typed in the terminal while the run goes on: a line is words to Kalino; Enter alone resumes what is
-    /// paused.
+    /// A line the user typed while the run goes on, in the terminal (watch_typed) or in a window (an app's, through its
+    /// inbox): words to Kalino; Enter alone resumes what is paused. Nothing once the run is over.
+    pub fn typed(&self, line: &str) {
+        if self.over.load(Ordering::SeqCst) {
+            return;
+        }
+        let text = line.trim();
+        if !text.is_empty() {
+            let t = self.now();
+            let first_step = lock(&self.steps).len();
+            lock(&self.requests).push(Request { asked_at: r3(t), first_step, text: Some(text.into()), ..Request::default() });
+            self.typed_words(text);
+            self.put(Typed { t: t.into(), text: text.into() });
+        } else {
+            let stopped = { let c = lock(&self.core); c.halted || c.paused };
+            if stopped {
+                let seq = self.control("resume");
+                self.log(Who::USER, "pressed Enter to go on", false, &[]);
+                self.put(Control { t: self.now().into(), kind: "resume".into(), seq });
+            }
+        }
+    }
+
+    /// Whether the user can type to the run: in its terminal, as long as that gives lines, or in a window
+    /// (Setup.window).
+    fn typed_to(&self) -> bool {
+        self.typing.load(Ordering::SeqCst) || self.window
+    }
+
+    /// What is typed in the terminal while the run goes on, a line at a time (typed).
     fn watch_typed(self: &Arc<Self>) {
         let me = self.clone();
         let pressing = move || me.now() < *lock(&me.pressing);
-        let mut each = |line: String| {
-            if self.over.load(Ordering::SeqCst) {
-                return;
-            }
-            let text = line.trim();
-            if !text.is_empty() {
-                let t = self.now();
-                let first_step = lock(&self.steps).len();
-                lock(&self.requests).push(Request { asked_at: r3(t), first_step, text: Some(text.into()), ..Request::default() });
-                self.typed_words(text);
-                self.put(Typed { t: t.into(), text: text.into() });
-            } else {
-                let stopped = { let c = lock(&self.core); c.halted || c.paused };
-                if stopped {
-                    let seq = self.control("resume");
-                    self.log(Who::USER, "pressed Enter to go on", false, &[]);
-                    self.put(Control { t: self.now().into(), kind: "resume".into(), seq });
-                }
-            }
-        };
+        let mut each = |line: String| self.typed(&line);
         if let Err(words) = caught(|| self.view.lines(&pressing, &mut each)) {
             self.log(Who::RUNTIME, &format!("cannot read what is typed: {PANIC}: {words}"), false, &[]);
         }
@@ -2410,13 +2582,16 @@ pub struct Setup {
     /// Within a batch, a step goes without the screen coming to rest before a key, a text typed or a named click whose
     /// name is found (run_action); off, the screen comes to rest as before.
     pub blind: bool,
+    /// The user types to the run in a window too (an app's, which started this program; Shared::typed takes each
+    /// line), whenever: the run waits for what is typed there, as it does while its terminal can be typed in.
+    pub window: bool,
 }
 
 /// A run with no look, nothing typed, no watcher, no reading ahead, shown nowhere, on the machine's clock.
 impl Default for Setup {
     fn default() -> Setup {
         Setup { look: false, enter: false, view: Arc::new(Quiet), watcher: None, prefill: false, clock: Arc::new(Real),
-                mark: String::new(), hold_by_ear: None, stream_acts: false, blind: false }
+                mark: String::new(), hold_by_ear: None, stream_acts: false, blind: false, window: false }
     }
 }
 
@@ -2489,6 +2664,7 @@ impl Live {
             pads: Mutex::default(),
             pressing: Mutex::new(0.0),
             hand_at: Mutex::new(f64::NEG_INFINITY),
+            escapes_from: Mutex::default(),
             words_at: Mutex::new(0.0),
             over: AtomicBool::new(false),
             interrupted: AtomicBool::new(false),
@@ -2505,6 +2681,7 @@ impl Live {
             hand: AtomicUsize::new(0),
             look,
             enter: setup.enter,
+            window: setup.window,
             stream_acts: setup.stream_acts,
             blind: setup.blind,
             unrested: AtomicBool::new(false),
@@ -2520,6 +2697,8 @@ impl Live {
             hand_rest: Mutex::new(HAND_REST),
             watched: AtomicUsize::new(0),
             before: Mutex::default(),
+            acts: Mutex::default(),
+            chatted: Mutex::default(),
             clock: clock.clone(),
         });
         let wall = clock.wall();
@@ -2570,7 +2749,7 @@ impl Live {
                 self.spawn("ear", |s| s.watch_ear());
             }
         }
-        if first.is_some() || !mic && !self.s.typing.load(Ordering::SeqCst) {    // nothing asked yet: it can be typed
+        if first.is_some() || !mic && !self.s.typed_to() {    // nothing asked yet: it can be typed
             self.ask(first.unwrap_or(Ask::Typed(String::new())));
         }
         let mut left = then;
@@ -2599,7 +2778,7 @@ impl Live {
                 break;
             }
             // Stuck, the core waits for other words; from a live microphone or the keyboard they can still come.
-            let typing = self.s.typing.load(Ordering::SeqCst);
+            let typing = self.s.typed_to();
             if (status == "cancelled" || status == "stuck" && !mic && !typing) && lock(&self.pending).is_empty() {
                 break;
             }
@@ -2641,7 +2820,7 @@ impl Live {
     /// A run for one request (no session) ends with it.
     fn goes_on(&mut self, more: bool, mic: bool) -> bool {
         let (status, session) = { let c = lock(&self.s.core); (c.status.clone(), c.session) };
-        let typing = self.s.typing.load(Ordering::SeqCst);
+        let typing = self.s.typed_to();
         let said = self.s.listening.load(Ordering::SeqCst) || typing && (session || !OVER.contains(&status.as_str()));
         let busy = !lock(&self.pending).is_empty() || self.talking != 0 || more || !self.s.events.is_empty();
         let asked = !lock(&self.s.requests).is_empty();
@@ -2787,7 +2966,9 @@ impl Live {
             }
             Event::Planned(p) => {
                 pending.remove(&p.request);
-                lock(&self.s.telling).back.remove(&p.request);
+                let mut tel = lock(&self.s.telling);
+                tel.back.remove(&p.request);
+                tel.wrote.remove(&p.request);           // the core has the decision now: the bottom line goes on from it
             }
             Event::Executed(x) => {
                 pending.remove(&x.action_id);
@@ -2862,7 +3043,7 @@ impl Live {
                            a.kind == "wait", &[("args", Value::Object(a.args.clone()))]);
                 let said = lx::caption(&a.kind, &a.target, &a.args, "");
                 if !returning {
-                    self.s.chat("assistant", &said, "", if a.label == said { "" } else { &a.label }, "");
+                    self.s.act(&said, &a.label);
                 }
                 self.show_standing();                  // before the step runs: while it does, the view keeps still
                 let (on, after, more, next) = {
@@ -2887,9 +3068,10 @@ impl Live {
             }
             Effect::Say(say) => {
                 self.says.push(say.text.clone());
-                self.s.chat("assistant", &say.text, "", "", "");
-                self.s.view.said(&say.text);
-                self.s.log(Who::ASSISTANT, &say.text, false, &[]);
+                let shown = lx::shown(&say.text);
+                self.s.chat("assistant", &shown, "", "", "");
+                self.s.view.said(&shown);
+                self.s.log(Who::ASSISTANT, &shown, false, &[]);
             }
             Effect::StartTimer(t) => {
                 self.n += 1;
@@ -2994,7 +3176,7 @@ impl Live {
     fn note(&self, e: &Show) {
         let mut said = tr(&e.status, &[]);
         if !e.label.is_empty() {
-            said += &tr(": {names}", &[("names", &e.label)]);
+            said += &lx::about_line(&e.label);
         }
         let how = self.how_on(&e.status);
         let text = if how.is_empty() { said } else { tr("{said}. {how}", &[("said", &said), ("how", &how)]) };
@@ -3018,7 +3200,3 @@ impl Live {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../../../tests/rust/engine/streamed.rs"]
-mod streamed;

@@ -11,6 +11,7 @@ use super::panel;
 use super::paint::{lettered, put, text_width};
 use super::screen::{pixels, scale, Dib};
 use crate::agent::Agent;
+use crate::bridge;
 use crate::canvas::lay;
 use crate::hand::{CoreState, Outcome, Taps, TriggerKey, RIGHT_CTRL};
 use crate::keys;
@@ -75,7 +76,7 @@ pub struct Ui {
 static UI: OnceLock<Ui> = OnceLock::new();
 
 fn settings_file() -> std::path::PathBuf {
-    crate::place::home().join("settings.json")
+    crate::place::home().join(crate::folder::WINDOW)
 }
 
 /// A setting changed, and kept for the next start.
@@ -115,6 +116,10 @@ fn post(to: &AtomicIsize, msg: u32, w: usize) {
 /// clears; {"caption"} alone sets the subtitle and leaves the rest as it is. From any thread.
 pub fn show(what: &Json) {
     let Some(u) = UI.get() else { return };
+    if what.contains_key("config") {
+        took_config(u, what);                       // Kalino's settings: the keys and listening all the time
+        return;
+    }
     if let Some(line) = what.get("chat").and_then(Value::as_object) {
         panel::add(line);                           // a line of the conversation: the panel's alone
         return;
@@ -349,13 +354,12 @@ impl Tray {
     }
 }
 
-/// How to be heard and not, said in the conversation once a core first listens: with no microphone, or a core that takes
-/// only what is typed, nothing is heard.
+/// Keys that are not seen, said in the conversation once a core first listens.
 fn said_how() {
     static SAID: AtomicBool = AtomicBool::new(false);
-    if !SAID.swap(true, Ordering::Relaxed) {
+    if !keys_watched() && !SAID.swap(true, Ordering::Relaxed) {
         let mut line = Json::new();
-        for (k, v) in [("who", "note"), ("tone", "tip"), ("text", hint().as_str())] {
+        for (k, v) in [("who", "note"), ("tone", "error"), ("text", hint().as_str())] {
             line.insert(k.into(), json!(v));
         }
         panel::add(&line);
@@ -396,34 +400,66 @@ fn moved(hwnd: HWND, voice: bool) {
     });
 }
 
+/// Kalino's settings as the core keeps them (config): the keys tapped to be heard and whether all the time, done here.
+/// What an older agent's file kept of them goes to the core once, where the core has them at their defaults.
+fn took_config(u: &Ui, what: &Json) {
+    let keys: Vec<u16> = bridge::setting(what, bridge::LISTEN_KEY).and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|k| k.as_u64()).filter_map(|k| u16::try_from(k).ok()).collect())
+        .unwrap_or_default();
+    let always = bridge::setting(what, bridge::ALWAYS_LISTEN).and_then(Value::as_bool);
+    if !keys.is_empty() {
+        u.trigger.lock().unwrap().codes = keys.iter().copied().collect();
+    }
+    let older = {
+        let mut s = u.settings.lock().unwrap();
+        if !keys.is_empty() {
+            s.trigger = keys;
+        }
+        s.always = always.or(s.always);
+        if u.agent.get().is_some() { std::mem::take(&mut s.older) } else { Json::new() }
+    };
+    let Some(agent) = u.agent.get() else { return };
+    if always.is_some_and(|all| all != agent.ear.setting()) {     // the setting changed, never the microphone off
+        agent.ear.set_always(always.unwrap_or(true));
+    }
+    if !older.is_empty() {
+        for (name, value) in older {
+            if bridge::at_default(what, &name) {
+                agent.inbox.post(bridge::configure(&name, value));
+            }
+        }
+        u.settings.lock().unwrap().save(&settings_file());
+    }
+}
+
+/// A setting of the core's changed here (the keys, listening all the time): for the core to keep, which says it back.
+fn keep_in_core(name: &str, value: Value) {
+    if let Some(agent) = ui().agent.get() {
+        agent.inbox.post(bridge::configure(name, value));
+    }
+}
+
 fn key_names() -> String {
     let codes = ui().settings.lock().unwrap().trigger.clone();
     codes.iter().map(|&c| keys::display_name(c)).collect::<Vec<_>>().join(&lang::tr(" or ", &[]))
 }
 
-/// How to be heard and not, as things stand: with the trigger key when the keys are watched, else with the tray icon.
+/// What the menu says of the keys: which they are, or that they are not seen.
 fn hint() -> String {
-    let always = ui().agent.get().map_or(true, |a| a.ear.always());
-    match (keys_watched(), always) {
-        (true, true) => lang::tr("Listening all the time; tap {keys} to stop listening", &[("keys", &key_names())]),
-        (true, false) => lang::tr("Tap {keys} to start speaking and again to stop, twice quickly to be heard all the time",
-                                  &[("keys", &key_names())]),
-        // Windows 11 keeps a new icon behind the ^ until the user takes it out
-        (false, true) => lang::tr("Listening all the time; click the tray icon (behind the ^ if it is not there) to stop listening", &[]),
-        (false, false) => lang::tr("Click the tray icon (behind the ^ if it is not there) to start speaking and again to stop, twice quickly to be heard all the time", &[]),
+    if keys_watched() {
+        lang::tr("Shortcut: {keys}", &[("keys", &key_names())])
+    } else {
+        lang::tr("Shortcut unavailable", &[])
     }
 }
 
 /// Whether the user is heard for this request, said on the screen.
 fn said_listening(agent: &Agent) {
     let s = agent.menu_state();
-    let stop = if keys_watched() { lang::tr("tap {keys} again to stop", &[("keys", &key_names())]) } else {
-        lang::tr("click the tray icon again to stop", &[])
-    };
     caption(&if !s.listening { String::new() } else if s.connected {
-        lang::tr("Listening… ({stop})", &[("stop", &stop)])
+        lang::tr("Listening…", &[])
     } else {
-        lang::tr("Core not connected; nothing said is heard", &[])
+        lang::tr("Not connected", &[])
     });
 }
 
@@ -433,13 +469,20 @@ fn listen(on: bool) {
     said_listening(agent);
 }
 
-/// The user chose to be heard all the time, or not to be: kept for the next start and said on the screen.
+/// The tray's Start and Stop listening: the user's own switch (Ear::listen), off hearing nothing at all.
+fn switched(on: bool) {
+    let Some(agent) = ui().agent.get() else { return };
+    agent.ear.listen(on);
+    said_listening(agent);
+}
+
+/// The user chose to be heard all the time, or not to be: kept by the core for the next start, and said on the screen.
 fn chose_always(on: bool) {
-    set(|s| s.always = Some(on));
-    caption(&match (on, keys_watched()) {
-        (false, _) => lang::tr("Always listening: off", &[]),
-        (true, true) => lang::tr("Always listening: on (tap {keys} to turn it off)", &[("keys", &key_names())]),
-        (true, false) => lang::tr("Always listening: on (click the tray icon to turn it off)", &[]),
+    ui().settings.lock().unwrap().always = Some(on);
+    keep_in_core(bridge::ALWAYS_LISTEN, json!(on));
+    caption(&match on {
+        false => lang::tr("Always listen: off", &[]),
+        true => lang::tr("Always listen: on", &[]),
     });
 }
 
@@ -454,7 +497,8 @@ fn tapped(twice: bool) {
 
 fn set_keys(codes: Vec<u16>) {
     ui().trigger.lock().unwrap().codes = codes.iter().copied().collect();
-    set(|s| s.trigger = codes);
+    ui().settings.lock().unwrap().trigger = codes.clone();
+    keep_in_core(bridge::LISTEN_KEY, json!(codes));
     caption(&lang::tr("Shortcut: {keys}", &[("keys", &key_names())]));
 }
 
@@ -474,14 +518,19 @@ fn menu(hwnd: HWND) {
         add(MF_STRING | MF_GRAYED, 0, &s.line());
         add(MF_SEPARATOR, 0, "");
         add(MF_STRING, 1, &s.listen_title());
-        add(MF_STRING | if s.always { MF_CHECKED } else { MF_UNCHECKED }, 2, &lang::tr("Always listen (no key)", &[]));
-        add(MF_STRING, 3, &lang::tr("Stop what is under way", &[]));
+        add(MF_STRING | if s.always { MF_CHECKED } else { MF_UNCHECKED }, 2, &lang::tr("Always listen", &[]));
+        add(MF_STRING, 3, &lang::tr("Stop", &[]));
         add(MF_SEPARATOR, 0, "");
-        add(MF_STRING, 7, &lang::tr(if panel::shown() { "Hide the conversation" } else { "Show the conversation" }, &[]));
+        add(MF_STRING, 7, &lang::tr(if panel::shown() { "Hide window" } else { "Show window" }, &[]));
         add(MF_SEPARATOR, 0, "");
         if keys_watched() {
-            add(MF_STRING, 4, &lang::tr("Change the shortcut…", &[]));
-            add(MF_STRING, 5, &lang::tr("Reset the shortcut to Right Ctrl", &[]));
+            add(MF_STRING, 4, &lang::tr("Change shortcut…", &[]));
+            add(MF_STRING, 5, &lang::tr("Reset shortcut", &[]));
+            add(MF_SEPARATOR, 0, "");
+        }
+        let newer = model_menu::update(&status);
+        if !newer.is_empty() {
+            build(m, &newer, &mut acts);
             add(MF_SEPARATOR, 0, "");
         }
         add(MF_STRING, 6, &lang::tr("Quit Kalino", &[]));
@@ -492,11 +541,10 @@ fn menu(hwnd: HWND) {
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(m);
         match id {
-            1 => listen(!agent.ear.listening()),
+            1 => switched(!agent.ear.hears()),
             2 => {
                 let always = !agent.ear.always();
-                agent.ear.set_always(always);
-                agent.ear.set_listening(false);
+                agent.ear.set_always(always);          // off leaves hearing for now as it is (protocol/: always)
                 chose_always(always);
             }
             3 => {
@@ -504,7 +552,7 @@ fn menu(hwnd: HWND) {
                 agent.hand.escaped(monotonic());              // as Esc: the core stops what is under way
             }
             4 => {
-                caption(&lang::tr("Press the key you want to start speaking with (Esc gives up)", &[]));
+                caption(&lang::tr("Press a new shortcut", &[]));
                 ui().trigger.lock().unwrap().capturing = true;
             }
             5 => set_keys(vec![RIGHT_CTRL]),
@@ -609,7 +657,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             if vk == 0x1B {
                 caption("");
             } else if TriggerKey::typing(vk) {
-                caption(&lang::tr("{key} is a key for typing, not a good shortcut", &[("key", &keys::display_name(vk))]));
+                caption(&lang::tr("{key} can't be a shortcut", &[("key", &keys::display_name(vk))]));
             } else {
                 set_keys(vec![vk]);
             }
