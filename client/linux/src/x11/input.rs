@@ -1,8 +1,8 @@
 //! Structured input only.
-use crate::control::Control;
-use crate::keymap::{Keymap, Lent};
-use crate::screen::{err, Screen};
-use crate::{apps, ime};
+use super::control::Control;
+use super::keymap::{Keymap, Lent};
+use super::screen::{err, Screen};
+use crate::ime;
 use kalino_agent_core::{
     action::{notches, Action},
     keys::{self, Modifier, Typed},
@@ -132,7 +132,6 @@ pub fn perform(a: &Action, c: &Control, lent: &mut Lent, screen: &Screen) -> Res
                 false,
             )
         }
-        "activate_app" => return apps::open(&text("app"), screen),
         "click" | "move" | "drag" | "mouse_down" | "mouse_up" | "keys" | "scroll" => (),
         _ => return unable(format!("unsupported X11 action: {kind}")),
     }

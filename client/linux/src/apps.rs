@@ -1,6 +1,6 @@
 //! The applications this desktop's menus show (.desktop files): what people call each, the dock's, and opening one by
 //! its name.
-use crate::screen::{err, Screen};
+use crate::backend::Backend;
 use kalino_agent_core::{
     app_name::{pick, AppName},
     lang,
@@ -160,12 +160,24 @@ fn window<'a>(windows: &'a [Value], classes: &[String]) -> Option<&'a str> {
 }
 
 /// Bring the application of this name in front, started when it has no window. A window's own class, title or id
-/// names it too.
-pub fn open(name: &str, screen: &Screen) -> Result<(), Error> {
-    if screen.activate(name).is_ok() {
+/// names it too when the backend provides global window geometry (X11). On backends without global window stacking
+/// (Wayland), launches/activates the matching `.desktop` entry directly via `gio launch` / `gtk-launch`.
+pub fn open(name: &str, backend: &dyn Backend) -> Result<(), Error> {
+    open_with(name, backend, &installed(&menus()), start, LOOKS, Duration::from_millis(100))
+}
+
+fn open_with(
+    name: &str,
+    backend: &dyn Backend,
+    all: &[(String, App)],
+    launcher: impl Fn(&Path) -> Result<(), Error>,
+    looks: u32,
+    poll_interval: Duration,
+) -> Result<(), Error> {
+    let has_geometry = backend.has_window_geometry();
+    if has_geometry && backend.activate(name).is_ok() {
         return Ok(());
     }
-    let all = installed(&menus());
     let names: Vec<Vec<String>> = all.iter().map(|(_, app)| app.names.clone()).collect();
     let found = match pick(name, &names) {
         AppName::None => pick(lang::english(name.trim()).unwrap_or(name), &names),
@@ -179,14 +191,19 @@ pub fn open(name: &str, screen: &Screen) -> Result<(), Error> {
         }
         AppName::None => return unable(format!("no application named {name} is installed")),
     };
-    if let Some(id) = window(&screen.windows(), &app.windows) {
-        return screen.activate(id);
+    if !has_geometry {
+        // Wayland fallback: no _NET_ACTIVE_WINDOW or global window list; gio launch / gtk-launch
+        // starts the application or raises an existing single-instance window via D-Bus activation.
+        return launcher(&app.file);
     }
-    start(&app.file)?;
-    for _ in 0..LOOKS {
-        sleep(Duration::from_millis(100));
-        if let Some(id) = window(&screen.windows(), &app.windows) {
-            return screen.activate(id);
+    if let Some(id) = window(&backend.windows(), &app.windows) {
+        return backend.activate(id);
+    }
+    launcher(&app.file)?;
+    for _ in 0..looks {
+        sleep(poll_interval);
+        if let Some(id) = window(&backend.windows(), &app.windows) {
+            return backend.activate(id);
         }
     }
     Ok(()) // started: its window goes by a name of its own, or is still to come
@@ -206,5 +223,151 @@ fn start(file: &Path) -> Result<(), Error> {
             return Ok(());
         }
     }
-    Err(err(format!("{} could not be started (with gio or gtk-launch)", id.to_string_lossy())))
+    unable(format!("{} could not be started (with gio or gtk-launch)", id.to_string_lossy()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::BackendHealth;
+    use kalino_agent_core::{action::Action, frame::Frame};
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    struct FakeBackend {
+        has_geometry: bool,
+        windows: Mutex<Vec<Value>>,
+        activated: Mutex<Vec<String>>,
+        activate_direct_ok: bool,
+    }
+
+    impl FakeBackend {
+        fn new(has_geometry: bool, windows: Vec<Value>) -> Self {
+            Self {
+                has_geometry,
+                windows: Mutex::new(windows),
+                activated: Mutex::new(Vec::new()),
+                activate_direct_ok: false,
+            }
+        }
+    }
+
+    impl Backend for FakeBackend {
+        fn screen_size(&self) -> (f64, f64, f64) { (1280.0, 720.0, 1.0) }
+        fn grab(&self) -> Result<Frame, Error> { Frame::new(1, 1, vec![0; 4]).map_err(Error::Unable) }
+        fn compose(&self, frame: &Frame, _width: usize) -> Result<Frame, Error> { Ok(frame.clone()) }
+        fn perform(&self, _action: &Action) -> Result<(), Error> { Ok(()) }
+        fn has_window_geometry(&self) -> bool { self.has_geometry }
+        fn windows(&self) -> Vec<Value> { self.windows.lock().unwrap().clone() }
+        fn activate(&self, target: &str) -> Result<(), Error> {
+            self.activated.lock().unwrap().push(target.to_string());
+            if self.activate_direct_ok || target.starts_with("0x") {
+                Ok(())
+            } else {
+                unable("window not found")
+            }
+        }
+        fn health(&self) -> BackendHealth {
+            BackendHealth { input: "test", screen: true, input_ready: true, missing: vec![] }
+        }
+    }
+
+    fn sample_apps() -> Vec<(String, App)> {
+        vec![
+            (
+                "firefox.desktop".into(),
+                App {
+                    file: PathBuf::from("/usr/share/applications/firefox.desktop"),
+                    names: vec!["Firefox".into()],
+                    windows: vec!["firefox".into()],
+                },
+            ),
+            (
+                "org.gnome.Terminal.desktop".into(),
+                App {
+                    file: PathBuf::from("/usr/share/applications/org.gnome.Terminal.desktop"),
+                    names: vec!["Terminal".into()],
+                    windows: vec!["gnome-terminal".into(), "terminal".into()],
+                },
+            ),
+        ]
+    }
+
+    #[test]
+    fn wayland_fallback_launches_directly_without_activate_or_polling() {
+        let backend = FakeBackend::new(false, vec![]);
+        let launched = Mutex::new(Vec::new());
+        let res = open_with(
+            "Firefox",
+            &backend,
+            &sample_apps(),
+            |path| {
+                launched.lock().unwrap().push(path.to_path_buf());
+                Ok(())
+            },
+            LOOKS,
+            Duration::from_secs(60), // would hang if polling happened
+        );
+        assert!(res.is_ok());
+        assert_eq!(
+            *launched.lock().unwrap(),
+            vec![PathBuf::from("/usr/share/applications/firefox.desktop")]
+        );
+        assert!(backend.activated.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn x11_activates_existing_window_by_class_without_launching() {
+        let backend = FakeBackend::new(
+            true,
+            vec![json!({"id": "0x00000042", "app": "Firefox", "title": "Home"})],
+        );
+        let launched = Mutex::new(Vec::new());
+        let res = open_with(
+            "Firefox",
+            &backend,
+            &sample_apps(),
+            |path| {
+                launched.lock().unwrap().push(path.to_path_buf());
+                Ok(())
+            },
+            2,
+            Duration::from_millis(1),
+        );
+        assert!(res.is_ok());
+        assert!(launched.lock().unwrap().is_empty());
+        assert_eq!(*backend.activated.lock().unwrap(), vec!["Firefox", "0x00000042"]);
+    }
+
+    #[test]
+    fn x11_launches_and_activates_once_window_appears() {
+        let backend = FakeBackend::new(true, vec![]);
+        let launched = Mutex::new(Vec::new());
+        let res = open_with(
+            "Firefox",
+            &backend,
+            &sample_apps(),
+            |path| {
+                launched.lock().unwrap().push(path.to_path_buf());
+                backend
+                    .windows
+                    .lock()
+                    .unwrap()
+                    .push(json!({"id": "0x00000099", "app": "firefox", "title": "New Tab"}));
+                Ok(())
+            },
+            3,
+            Duration::from_millis(1),
+        );
+        assert!(res.is_ok());
+        assert_eq!(launched.lock().unwrap().len(), 1);
+        assert_eq!(*backend.activated.lock().unwrap(), vec!["Firefox", "0x00000099"]);
+    }
+
+    #[test]
+    fn unknown_app_returns_unable_on_wayland() {
+        let backend = FakeBackend::new(false, vec![]);
+        let res = open_with("NonexistentApp", &backend, &sample_apps(), |_| Ok(()), 1, Duration::from_millis(1));
+        assert!(res.is_err());
+    }
 }

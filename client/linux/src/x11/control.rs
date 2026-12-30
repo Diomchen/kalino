@@ -1,6 +1,6 @@
 //! XI2 raw events remain visible during grabs. Match our XTEST requests by serial, not a blind time window.
-use crate::keymap::{Lent, KEPT};
-use crate::screen::err;
+use super::keymap::{Lent, KEPT};
+use super::screen::err;
 use kalino_agent_core::{
     agent::Agent,
     wire::{monotonic, unable, Error},
