@@ -8,6 +8,7 @@
 pub mod input;
 pub mod pipewire;
 pub mod portal;
+pub mod shell_ext;
 pub mod shortcuts;
 pub mod token;
 
@@ -21,6 +22,8 @@ use kalino_agent_core::{
 };
 use pipewire::{FrameCache, PipeWireCapture};
 use portal::{DbusPortalInput, PortalError, PortalInput};
+use serde_json::Value;
+use shell_ext::ShellExtBridge;
 use shortcuts::GlobalShortcutsHandle;
 use std::path::PathBuf;
 use std::sync::{
@@ -219,6 +222,7 @@ pub struct WaylandBackend {
     shared: Arc<Shared>,
     pointer: Mutex<(f64, f64)>,
     shortcuts: Mutex<Option<GlobalShortcutsHandle>>,
+    shell_ext: Arc<ShellExtBridge>,
     auto_auth: bool,
 }
 
@@ -230,6 +234,7 @@ impl WaylandBackend {
             shared: Arc::new(Shared::new(None)),
             pointer: Mutex::new((0.0, 0.0)),
             shortcuts: Mutex::new(None),
+            shell_ext: Arc::new(ShellExtBridge::new()),
             auto_auth: true,
         };
         backend.trigger_auth();
@@ -243,6 +248,7 @@ impl WaylandBackend {
             shared: Arc::new(Shared::new(None)),
             pointer: Mutex::new((0.0, 0.0)),
             shortcuts: Mutex::new(None),
+            shell_ext: Arc::new(ShellExtBridge::unavailable()),
             auto_auth: false,
         }
     }
@@ -254,6 +260,19 @@ impl WaylandBackend {
             shared: Arc::new(Shared::new(Some(token_path))),
             pointer: Mutex::new((0.0, 0.0)),
             shortcuts: Mutex::new(None),
+            shell_ext: Arc::new(ShellExtBridge::unavailable()),
+            auto_auth: false,
+        }
+    }
+
+    /// Construct a detached backend with a custom `ShellExtBridge` for headless unit tests.
+    #[cfg(test)]
+    pub(crate) fn new_detached_with_shell_ext(shell_ext: Arc<ShellExtBridge>) -> Self {
+        Self {
+            shared: Arc::new(Shared::new(None)),
+            pointer: Mutex::new((0.0, 0.0)),
+            shortcuts: Mutex::new(None),
+            shell_ext,
             auto_auth: false,
         }
     }
@@ -492,7 +511,32 @@ impl Backend for WaylandBackend {
             };
         };
         let (w, h, _) = self.screen_size();
-        input::perform(action, portal.as_ref(), &self.pointer, (w, h))
+        input::perform(action, portal.as_ref(), &self.pointer, (w, h))?;
+        if action.kind == "click" {
+            if let Some((x, y)) = action.point() {
+                let (ox, oy) = self.screen_origin();
+                let gx = (x.round() as i32).saturating_add(ox);
+                let gy = (y.round() as i32).saturating_add(oy);
+                let _ = self.shell_ext.show_click_ring(gx, gy);
+            }
+        }
+        Ok(())
+    }
+
+    fn has_window_geometry(&self) -> bool {
+        self.shell_ext.is_available()
+    }
+
+    fn windows(&self) -> Vec<Value> {
+        self.shell_ext.windows(self.screen_origin())
+    }
+
+    fn focus(&self) -> (String, String) {
+        self.shell_ext.focus()
+    }
+
+    fn activate(&self, target: &str) -> Result<(), Error> {
+        self.shell_ext.activate(target)
     }
 
     fn health(&self) -> BackendHealth {
@@ -841,5 +885,99 @@ mod tests {
         if let Some(dir) = token_path.parent() {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    struct MockExt {
+        fail_ring: AtomicBool,
+        focused: Mutex<Vec<u32>>,
+        rings: Mutex<Vec<(i32, i32)>>,
+    }
+
+    impl shell_ext::ShellExtClient for MockExt {
+        fn name_has_owner(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn list_windows(&self) -> Result<String, String> {
+            Ok(r#"[
+                {"id": 7, "title": "Editor", "wm_class": "Code", "pid": 111, "x": 2020, "y": 50, "width": 900, "height": 700, "focused": true, "minimized": false, "above": false},
+                {"id": 8, "title": "Browser", "wm_class": "firefox", "pid": 222, "x": 1920, "y": 0, "width": 1920, "height": 1080, "focused": false, "minimized": false, "above": false}
+            ]"#.to_string())
+        }
+        fn focus_window(&self, id: u32) -> Result<bool, String> {
+            self.focused.lock().unwrap().push(id);
+            Ok(true)
+        }
+        fn set_above(&self, _id: u32, _above: bool) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn show_click_ring(&self, x: i32, y: i32) -> Result<bool, String> {
+            if self.fail_ring.load(Ordering::SeqCst) {
+                return Err("ring error".to_string());
+            }
+            self.rings.lock().unwrap().push((x, y));
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn wayland_backend_bridges_shell_extension_geometry_focus_activate_and_click_ring() {
+        let mock = Arc::new(MockExt {
+            fail_ring: AtomicBool::new(false),
+            focused: Mutex::new(Vec::new()),
+            rings: Mutex::new(Vec::new()),
+        });
+        let bridge = Arc::new(ShellExtBridge::with_client(
+            mock.clone(),
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            true,
+        ));
+        let backend = WaylandBackend::new_detached_with_shell_ext(bridge);
+        {
+            let mut s = backend.shared.state.lock().unwrap();
+            s.screen_ready = true;
+            s.input_ready = true;
+            s.active_input = Some(Arc::new(NoopPortal));
+        }
+        backend.shared.cache.set_logical_size(Some((1920, 1080)));
+        backend.shared.cache.set_position((1920, 0));
+
+        assert!(backend.has_window_geometry());
+
+        // windows() subtracts screen_origin() (1920, 0) from global extension rects.
+        let wins = backend.windows();
+        assert_eq!(wins.len(), 2);
+        assert_eq!(wins[0]["id"], "0x00000007");
+        assert_eq!(wins[0]["x"], 100);
+        assert_eq!(wins[0]["y"], 50);
+        assert_eq!(wins[1]["id"], "0x00000008");
+        assert_eq!(wins[1]["x"], 0);
+
+        // focus() and activate() delegate to the extension.
+        assert_eq!(backend.focus(), ("0x00000007".to_string(), "Code".to_string()));
+        backend.activate("firefox").unwrap();
+        assert_eq!(*mock.focused.lock().unwrap(), vec![8]);
+
+        // perform(click) sends ShowClickRing in global coordinates (point + screen_origin).
+        let click = Action::new(
+            "click",
+            "",
+            Json::from_iter([("x".into(), json!(150)), ("y".into(), json!(220))]),
+        );
+        backend.perform(&click).unwrap();
+        assert_eq!(*mock.rings.lock().unwrap(), vec![(2070, 220)]);
+
+        // A failure in ShowClickRing must never cause perform(click) to fail.
+        mock.fail_ring.store(true, Ordering::SeqCst);
+        assert!(backend.perform(&click).is_ok());
+    }
+
+    #[test]
+    fn wayland_backend_without_extension_degrades_cleanly_to_portal_mode() {
+        let backend = WaylandBackend::new_detached();
+        assert!(!backend.has_window_geometry());
+        assert!(backend.windows().is_empty());
+        assert_eq!(backend.focus(), (String::new(), String::new()));
+        assert!(backend.activate("firefox").is_err());
     }
 }
