@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: Apache-2.0
+// Optional GNOME Shell companion extension for Kalino (GNOME 45–48, ESM).
+//
+// Exports a minimal, read-only/UI-local session D-Bus service at:
+//   Bus name:    org.heykalino.Shell
+//   Object path: /org/heykalino/Shell
+//   Interface:   org.heykalino.Shell
+//
+// No network calls, no subprocess execution, and no eval/shell injection.
+
+import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import Graphene from 'gi://Graphene';
+import Meta from 'gi://Meta';
+import St from 'gi://St';
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+
+const BUS_NAME = 'org.heykalino.Shell';
+const OBJECT_PATH = '/org/heykalino/Shell';
+
+const RING_SIZE = 36;
+const RING_DURATION_MS = 300;
+const RING_CLEANUP_SAFETY_MS = 450;
+const MAX_ACTIVE_RINGS = 8;
+
+const DBUS_IFACE_XML = `
+<node>
+  <interface name="org.heykalino.Shell">
+    <method name="ListWindows">
+      <arg type="s" direction="out" name="windows_json"/>
+    </method>
+    <method name="FocusWindow">
+      <arg type="u" direction="in" name="id"/>
+      <arg type="b" direction="out" name="ok"/>
+    </method>
+    <method name="SetAbove">
+      <arg type="u" direction="in" name="id"/>
+      <arg type="b" direction="in" name="above"/>
+      <arg type="b" direction="out" name="ok"/>
+    </method>
+    <method name="ShowClickRing">
+      <arg type="i" direction="in" name="x"/>
+      <arg type="i" direction="in" name="y"/>
+      <arg type="b" direction="out" name="ok"/>
+    </method>
+  </interface>
+</node>
+`;
+
+class KalinoShellService {
+    constructor(extension) {
+        this._extension = extension;
+    }
+
+    /**
+     * Return a JSON array of visible normal windows on the active workspace in
+     * front-to-back stacking order.
+     *
+     * @returns {string}
+     */
+    ListWindows() {
+        const activeWorkspace = global.workspace_manager.get_active_workspace();
+        const actors = global.get_window_actors();
+        const candidates = [];
+
+        for (const actor of actors) {
+            const win = actor.get_meta_window?.();
+            if (!win)
+                continue;
+            if (win.get_window_type() !== Meta.WindowType.NORMAL)
+                continue;
+            if (win.minimized || !win.showing_on_its_workspace())
+                continue;
+            if (activeWorkspace && !win.located_on_workspace(activeWorkspace))
+                continue;
+            candidates.push(win);
+        }
+
+        if (candidates.length === 0)
+            return '[]';
+
+        // sort_windows_by_stacking returns back-to-front; reverse for front-to-back.
+        const ordered = global.display.sort_windows_by_stacking(candidates).reverse();
+        const result = [];
+
+        for (const win of ordered) {
+            const rect = win.get_frame_rect();
+            if (!rect || rect.width <= 0 || rect.height <= 0)
+                continue;
+
+            const rawPid = win.get_pid();
+            const pid = Number.isFinite(rawPid) && rawPid > 0 ? rawPid : 0;
+
+            result.push({
+                id: win.get_id(),
+                title: win.get_title() ?? '',
+                wm_class: win.get_wm_class() ?? win.get_wm_class_instance() ?? '',
+                pid,
+                x: Math.round(rect.x),
+                y: Math.round(rect.y),
+                width: Math.round(rect.width),
+                height: Math.round(rect.height),
+                focused: Boolean(win.has_focus()),
+                minimized: Boolean(win.minimized),
+                above: Boolean(win.is_above()),
+            });
+        }
+
+        return JSON.stringify(result);
+    }
+
+    /**
+     * Activate and raise a window by its stable MetaWindow ID.
+     *
+     * @param {number} id
+     * @returns {boolean}
+     */
+    FocusWindow(id) {
+        const win = this._findWindowById(id);
+        if (!win)
+            return false;
+
+        if (win.minimized)
+            win.unminimize();
+
+        win.activate(global.get_current_time());
+        return true;
+    }
+
+    /**
+     * Toggle always-on-top state for a window by its stable MetaWindow ID.
+     *
+     * @param {number} id
+     * @param {boolean} above
+     * @returns {boolean}
+     */
+    SetAbove(id, above) {
+        const win = this._findWindowById(id);
+        if (!win)
+            return false;
+
+        if (above)
+            win.make_above();
+        else
+            win.unmake_above();
+
+        return true;
+    }
+
+    /**
+     * Render a transient, non-reactive click ring at global logical coordinates (x, y).
+     *
+     * @param {number} x
+     * @param {number} y
+     * @returns {boolean}
+     */
+    ShowClickRing(x, y) {
+        return this._extension.showClickRing(x, y);
+    }
+
+    _findWindowById(id) {
+        for (const actor of global.get_window_actors()) {
+            const win = actor.get_meta_window?.();
+            if (win && win.get_id() === id)
+                return win;
+        }
+        return null;
+    }
+}
+
+export default class KalinoShellExtension extends Extension {
+    enable() {
+        this._activeRings = new Set();
+        this._service = new KalinoShellService(this);
+        this._dbusObj = Gio.DBusExportedObject.wrapJSObject(DBUS_IFACE_XML, this._service);
+        this._dbusObj.export(Gio.DBus.session, OBJECT_PATH);
+        this._ownerId = Gio.bus_own_name(
+            Gio.BusType.SESSION,
+            BUS_NAME,
+            Gio.BusNameOwnerFlags.NONE,
+            null,
+            null,
+            null,
+        );
+    }
+
+    disable() {
+        this._clearClickRings();
+
+        if (this._dbusObj) {
+            this._dbusObj.unexport();
+            this._dbusObj = null;
+        }
+
+        if (this._ownerId) {
+            Gio.bus_unown_name(this._ownerId);
+            this._ownerId = 0;
+        }
+
+        this._service = null;
+    }
+
+    showClickRing(x, y) {
+        if (!Number.isFinite(x) || !Number.isFinite(y))
+            return false;
+
+        if (!this._activeRings)
+            return false;
+
+        while (this._activeRings.size >= MAX_ACTIVE_RINGS) {
+            const oldest = this._activeRings.values().next().value;
+            if (oldest)
+                oldest();
+            else
+                break;
+        }
+
+        const half = Math.floor(RING_SIZE / 2);
+        const ring = new St.Widget({
+            reactive: false,
+            can_focus: false,
+            track_hover: false,
+            width: RING_SIZE,
+            height: RING_SIZE,
+            x: Math.round(x) - half,
+            y: Math.round(y) - half,
+            opacity: 235,
+            scale_x: 0.85,
+            scale_y: 0.85,
+            pivot_point: new Graphene.Point({x: 0.5, y: 0.5}),
+            style: 'border: 3px solid #1468ed; border-radius: 999px; background-color: transparent;',
+        });
+
+        let cleaned = false;
+        let timeoutId = 0;
+
+        const cleanup = () => {
+            if (cleaned)
+                return;
+            cleaned = true;
+
+            if (timeoutId) {
+                GLib.source_remove(timeoutId);
+                timeoutId = 0;
+            }
+
+            this._activeRings?.delete(cleanup);
+
+            if (ring.get_parent())
+                ring.get_parent().remove_child(ring);
+            ring.destroy();
+        };
+
+        this._activeRings.add(cleanup);
+        Main.uiGroup.add_child(ring);
+
+        timeoutId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, RING_CLEANUP_SAFETY_MS, () => {
+            timeoutId = 0;
+            cleanup();
+            return GLib.SOURCE_REMOVE;
+        });
+
+        ring.ease({
+            scale_x: 1.35,
+            scale_y: 1.35,
+            opacity: 0,
+            duration: RING_DURATION_MS,
+            mode: Clutter.AnimationMode.EASE_OUT_QUAD,
+            onComplete: cleanup,
+        });
+
+        return true;
+    }
+
+    _clearClickRings() {
+        if (!this._activeRings)
+            return;
+
+        for (const cleanup of [...this._activeRings])
+            cleanup();
+
+        this._activeRings.clear();
+        this._activeRings = null;
+    }
+}
