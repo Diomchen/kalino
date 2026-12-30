@@ -305,6 +305,7 @@ fn run_authorization(shared: Arc<Shared>, epoch: u64) {
     match portal::open_session_with_token_path(shared.token_path.as_deref(), on_closed) {
         Ok((session, closed_flag)) => {
             shared.cache.set_logical_size(session.logical_size);
+            shared.cache.set_position(session.position);
 
             let input_impl: Arc<dyn PortalInput> = Arc::new(DbusPortalInput::new(
                 session.conn.clone(),
@@ -448,6 +449,10 @@ impl Backend for WaylandBackend {
 
     fn screen_size(&self) -> (f64, f64, f64) {
         self.shared.cache.screen_size()
+    }
+
+    fn screen_origin(&self) -> (i32, i32) {
+        self.shared.cache.screen_origin()
     }
 
     fn grab(&self) -> Result<Frame, Error> {

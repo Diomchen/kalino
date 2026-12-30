@@ -82,7 +82,12 @@ impl Desktop for Linux {
     fn elements(&self) -> (Vec<Value>, bool) {
         let (sw, sh, _) = self.screen();
         if !self.backend.has_window_geometry() {
-            return self.access.elements(None, (sw, sh), &|_, _, _| true);
+            let origin = self.backend.screen_origin();
+            let (mut items, partial) = self.access.elements(None, (sw, sh), origin, &|_, _, _| true);
+            for item in &mut items {
+                shift_frame(item, origin.0, origin.1);
+            }
+            return (items, partial);
         }
         let windows = self.windows();
         let Some(window) = self.focused(&windows) else {
@@ -96,6 +101,7 @@ impl Desktop for Linux {
         self.access.elements(
             Some((middle("x", "w"), middle("y", "h"), title)),
             (sw, sh),
+            (0, 0),
             &|x, y, t| lands(&windows, x, y, t),
         )
     }
@@ -104,7 +110,8 @@ impl Desktop for Linux {
     }
     fn element_at(&self, x: i32, y: i32) -> Option<Value> {
         if !self.backend.has_window_geometry() {
-            return Some(self.access.read(x, y, "", None));
+            let (ox, oy) = self.backend.screen_origin();
+            return Some(self.access.read(x.saturating_add(ox), y.saturating_add(oy), "", None));
         }
         let windows = self.windows();
         let title = front(&windows, x, y)
@@ -122,9 +129,18 @@ impl Desktop for Linux {
             if !whole && (x < 0 || y < 0 || x as f64 >= sw || y as f64 >= sh || reach as f64 > sw) {
                 return empty();
             }
-            let ask = Near { reach, budget, screen: (sw as i32, sh as i32), whole };
-            let mut answer = self.access.read(x, y, "", Some(ask));
+            let origin = self.backend.screen_origin();
+            let (gx, gy) = if whole {
+                (x, y)
+            } else {
+                (x.saturating_add(origin.0), y.saturating_add(origin.1))
+            };
+            let ask = Near { reach, budget, screen: (sw as i32, sh as i32), origin, whole };
+            let mut answer = self.access.read(gx, gy, "", Some(ask));
             if let Some(items) = answer["near"].as_array_mut() {
+                for item in items.iter_mut() {
+                    shift_frame(item, origin.0, origin.1);
+                }
                 items.retain(|item| {
                     if item[access::POPUP] == true {
                         return true;
@@ -157,7 +173,7 @@ impl Desktop for Linux {
         // read whole from the window's middle, which the reach takes in all of it from
         let middle = |p: &str, l: &str| (window[p].as_i64().unwrap_or(0) + window[l].as_i64().unwrap_or(0) / 2) as i32;
         let (u, v) = if whole { (middle("x", "w"), middle("y", "h")) } else { (x, y) };
-        let ask = Near { reach, budget, screen: (sw as i32, sh as i32), whole };
+        let ask = Near { reach, budget, screen: (sw as i32, sh as i32), origin: (0, 0), whole };
         let mut answer = self.access.read(u, v, title, Some(ask));
         let current = self.windows();
         let still = if whole { current.contains(window) } else { front(&current, u, v) == Some(window) };
@@ -236,16 +252,23 @@ impl Linux {
     /// to it; typing then goes where the keyboard is.
     fn by_ref(&self, a: &Action) -> Result<(), Error> {
         let (sw, sh, _) = self.screen();
+        let origin = if self.backend.has_window_geometry() {
+            (0, 0)
+        } else {
+            self.backend.screen_origin()
+        };
         let acted = if self.backend.has_window_geometry() {
             let windows = self.windows();
-            self.access.act(a, (sw, sh), &|x, y, t| lands(&windows, x, y, t))?
+            self.access.act(a, (sw, sh), (0, 0), &|x, y, t| lands(&windows, x, y, t))?
         } else {
-            self.access.act(a, (sw, sh), &|_, _, _| true)?
+            self.access.act(a, (sw, sh), origin, &|_, _, _| true)?
         };
         if let Acted::At(x, y) = acted {
+            let lx = x - f64::from(origin.0);
+            let ly = y - f64::from(origin.1);
             let mut click = Action::new("click", "", if a.kind == "click" { a.args.clone() } else { Json::new() });
-            click.args.insert("x".into(), json!(x.round()));
-            click.args.insert("y".into(), json!(y.round()));
+            click.args.insert("x".into(), json!(lx.round()));
+            click.args.insert("y".into(), json!(ly.round()));
             click.window = a.window.clone();
             self.perform(&click)?;
         }
@@ -255,6 +278,26 @@ impl Linux {
             return self.perform(&typing);
         }
         Ok(())
+    }
+}
+
+/// Translate an AT-SPI2 item's `frame` from global desktop coordinates into stream-local
+/// coordinates by subtracting the monitor origin `(ox, oy)`.
+fn shift_frame(item: &mut Value, ox: i32, oy: i32) {
+    if ox == 0 && oy == 0 {
+        return;
+    }
+    let Some(frame) = item.get_mut("frame").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (key, delta) in [("x", ox), ("y", oy)] {
+        if let Some(val) = frame.get_mut(key) {
+            if let Some(n) = val.as_i64() {
+                *val = json!(n - i64::from(delta));
+            } else if let Some(n) = val.as_f64() {
+                *val = json!(n - f64::from(delta));
+            }
+        }
     }
 }
 
@@ -297,6 +340,7 @@ mod tests {
 
     struct MockBackend {
         has_geometry: bool,
+        origin: (i32, i32),
         windows: Vec<Value>,
         focus: (String, String),
         health: BackendHealth,
@@ -306,8 +350,13 @@ mod tests {
 
     impl MockBackend {
         fn wayland() -> Self {
+            Self::wayland_at((0, 0))
+        }
+
+        fn wayland_at(origin: (i32, i32)) -> Self {
             Self {
                 has_geometry: false,
+                origin,
                 windows: Vec::new(),
                 focus: Default::default(),
                 health: BackendHealth {
@@ -324,6 +373,7 @@ mod tests {
         fn x11(windows: Vec<Value>, focus: (&str, &str)) -> Self {
             Self {
                 has_geometry: true,
+                origin: (0, 0),
                 windows,
                 focus: (focus.0.into(), focus.1.into()),
                 health: BackendHealth {
@@ -348,6 +398,9 @@ mod tests {
         }
         fn screen_size(&self) -> (f64, f64, f64) {
             (1920.0, 1080.0, 1.0)
+        }
+        fn screen_origin(&self) -> (i32, i32) {
+            self.origin
         }
         fn grab(&self) -> Result<Frame, Error> {
             Frame::new(1, 1, vec![0, 0, 0, 255]).map_err(Error::Unable)
@@ -463,5 +516,76 @@ mod tests {
         args.insert("app".into(), json!("Firefox"));
         let action = Action::new("activate_app", "", args);
         assert!(linux.perform(&action).is_err());
+    }
+
+    fn linux_with_offset(backend: Arc<MockBackend>, ox: i32, oy: i32) -> Linux {
+        let (mut bus, _, _) = FakeBus::sample_two_windows();
+        for node in bus.nodes.values_mut() {
+            if node.extents.2 > 0 && node.extents.3 > 0 {
+                node.extents.0 += ox;
+                node.extents.1 += oy;
+            }
+        }
+        Linux {
+            backend,
+            access: Access::with_mock(Arc::new(bus)),
+            app: OnceLock::new(),
+        }
+    }
+
+    #[test]
+    fn wayland_multimonitor_origin_translates_elements_element_at_near_and_by_ref() {
+        for (ox, oy) in [(1920, 0), (-1920, 120)] {
+            let backend = Arc::new(MockBackend::wayland_at((ox, oy)));
+            let linux = linux_with_offset(backend.clone(), ox, oy);
+
+            // 1. elements() clips to the secondary monitor in global AT-SPI2 coordinates
+            //    and returns stream-local logical frames.
+            let (items, partial) = linux.elements();
+            assert!(!partial);
+            let submit = items
+                .iter()
+                .find(|v| v["label"] == "Submit")
+                .expect("Submit button on secondary monitor should be discovered");
+            assert_eq!(submit["frame"], json!({"x": 100.0, "y": 100.0, "w": 100.0, "h": 40.0}));
+            let copy = items
+                .iter()
+                .find(|v| v["label"] == "Copy")
+                .expect("Popup item on secondary monitor should be discovered");
+            assert_eq!(copy["frame"], json!({"x": 210.0, "y": 210.0, "w": 100.0, "h": 30.0}));
+
+            // 2. element_at() translates stream-local (150, 120) -> global (ox+150, oy+120).
+            let at = linux.element_at(150, 120).unwrap();
+            let path = at["path"].as_array().unwrap();
+            assert_eq!(path[0], json!(["push button", "Submit"]));
+
+            // 3. near() translates both point-local queries and whole-screen queries,
+            //    and returns stream-local frames.
+            let near_pt = linux.near(150, 120, 100, Some(Duration::from_secs(1))).unwrap();
+            let pt_items = near_pt["near"].as_array().unwrap();
+            let pt_submit = pt_items
+                .iter()
+                .find(|v| v["label"] == "Submit")
+                .expect("point near() should find Submit on secondary monitor");
+            assert_eq!(pt_submit["frame"], json!({"x": 100, "y": 100, "w": 100, "h": 40}));
+
+            let near_all = linux.near(-1, -1, 3000, Some(Duration::from_secs(1))).unwrap();
+            let all_items = near_all["near"].as_array().unwrap();
+            let all_copy = all_items
+                .iter()
+                .find(|v| v["label"] == "Copy")
+                .expect("whole near() should find popup Copy on secondary monitor");
+            assert_eq!(all_copy["frame"], json!({"x": 210, "y": 210, "w": 100, "h": 30}));
+
+            // 4. by_ref() translates global landing center back to stream-local (150, 120).
+            let target = submit["ref"].as_str().unwrap().to_string();
+            let action = Action::new("click", &target, Json::new());
+            linux.perform(&action).expect("by_ref click should succeed on secondary monitor");
+
+            let performed = backend.performed.lock().unwrap();
+            assert_eq!(performed.len(), 1);
+            assert_eq!(performed[0].kind, "click");
+            assert_eq!(performed[0].point(), Some((150.0, 120.0)));
+        }
     }
 }

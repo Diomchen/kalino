@@ -99,6 +99,12 @@ pub trait Backend: Send + Sync {
     /// Screen dimensions in logical units `(width, height, scale)`.
     fn screen_size(&self) -> (f64, f64, f64);
 
+    /// Top-left origin offset `(x, y)` of this display in global logical desktop coordinates.
+    /// Defaults to `(0, 0)` for single-monitor setups and X11.
+    fn screen_origin(&self) -> (i32, i32) {
+        (0, 0)
+    }
+
     /// Capture the current screen frame.
     fn grab(&self) -> Result<Frame, Error>;
 
@@ -184,6 +190,7 @@ mod tests {
     fn minimal_backend_defaults_accommodate_wayland_constraints() {
         let backend = MinimalBackend;
         assert_eq!(backend.generation(), 0);
+        assert_eq!(backend.screen_origin(), (0, 0));
         assert!(backend.check_input(0).is_ok());
         assert!(backend.redraws().is_none());
         assert!(!backend.has_window_geometry());
