@@ -100,14 +100,13 @@ fn a_mac_new_enough(env: &Env) -> Vec<String> {
     vec![lang::tr(TOO_OLD, &[("since", &since), ("version", if version.is_empty() { "?" } else { version })])]
 }
 
-fn an_x11_session(env: &Env) -> Vec<String> {
-    if env.var("XDG_SESSION_TYPE") == "wayland" {
-        return vec![lang::tr(WAYLAND, &[])];
+fn a_graphical_session(env: &Env) -> Vec<String> {
+    let is_wayland = env.var("XDG_SESSION_TYPE").eq_ignore_ascii_case("wayland")
+        || !env.var("WAYLAND_DISPLAY").is_empty();
+    if is_wayland || !env.var("DISPLAY").is_empty() {
+        return vec![];
     }
-    if env.var("DISPLAY").is_empty() {
-        return vec![lang::tr(NO_DISPLAY, &[])];
-    }
-    vec![]
+    vec![lang::tr(NO_DISPLAY, &[])]
 }
 
 fn nothing_needed(_: &Env) -> Vec<String> {
@@ -325,7 +324,7 @@ pub fn systems() -> &'static [(&'static str, System)] {
             ..row("Linux", "{}", "lib{}.so",
                   &[Spot::Beside("kalino-agent"), Spot::Shared("kalino-agent"),
                     Spot::Checkout("crates/target/agent/kalino-agent")],
-                  "client/linux/", an_x11_session)
+                  "client/linux/", a_graphical_session)
         }),
     ]);
     &SYSTEMS
@@ -846,4 +845,37 @@ fn run_for(program: &Path, args: &[&str], vars: &[(String, String)], within: Dur
         }
     }
     reader.join().ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_with(vars: &[(&str, &str)]) -> Env {
+        Env {
+            vars: vars.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect(),
+            macos: String::new(),
+            os: "linux".to_string(),
+        }
+    }
+
+    #[test]
+    fn linux_session_gate_allows_wayland_and_x11_and_rejects_headless() {
+        let linux = system("linux");
+
+        // Pure Wayland session (no DISPLAY)
+        assert!((linux.needs)(&env_with(&[("XDG_SESSION_TYPE", "wayland"), ("WAYLAND_DISPLAY", "wayland-0")])).is_empty());
+        // XDG_SESSION_TYPE=wayland alone
+        assert!((linux.needs)(&env_with(&[("XDG_SESSION_TYPE", "wayland")])).is_empty());
+        // WAYLAND_DISPLAY alone
+        assert!((linux.needs)(&env_with(&[("WAYLAND_DISPLAY", "wayland-0")])).is_empty());
+        // X11 session
+        assert!((linux.needs)(&env_with(&[("XDG_SESSION_TYPE", "x11"), ("DISPLAY", ":0")])).is_empty());
+        assert!((linux.needs)(&env_with(&[("DISPLAY", ":0")])).is_empty());
+
+        // Headless (no DISPLAY, no WAYLAND_DISPLAY, not wayland)
+        let problems = (linux.needs)(&env_with(&[]));
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("DISPLAY"));
+    }
 }
