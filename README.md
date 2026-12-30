@@ -19,7 +19,7 @@
   <a href="https://heykalino.com/docs/#self-hosting"><img alt="Qwen" src="https://img.shields.io/badge/Qwen4-local-615CED?style=flat-square&logo=qwen&logoColor=white"></a>
 </p>
 
-<p align="center"><a href="#-news">News</a> · <a href="#quick-start">Quick start</a> · <a href="#leaderboard">Leaderboard</a> · <a href="#use-cases">Use cases</a> · <a href="#options">Options</a></p>
+<p align="center"><a href="#-news">News</a> · <a href="#quick-start">Quick start</a> · <a href="#leaderboard">Leaderboard</a> · <a href="#use-cases">Use cases</a> · <a href="#options">Options</a> · <a href="#community">Community</a></p>
 
 <p align="center">
   <img alt="Kalino: one core, any desktop, any model" src=".github/assets/poster.svg" width="100%">
@@ -130,6 +130,28 @@ Speech is always recognized on your computer, whichever model you use, so your v
 | `kalino update` | puts the newest version in place, the way Kalino was installed |
 | `kalino --lang zh` | speaks Chinese from now on, whatever the system's language (`en` for English) |
 | `kalino --dangerously-skip-approvals send` | sends without asking first; also delete, pay or all |
+
+## Community
+
+Welcome to the Kalino community! We’d love to hear your questions, ideas, and feedback.
+
+<table>
+  <tr>
+    <th align="center" width="33%">WeChat</th>
+    <th align="center" width="33%">Discord</th>
+    <th align="center" width="33%">QQ</th>
+  </tr>
+  <tr>
+    <td align="center"><a href=".github/assets/wechat-group.png"><img src=".github/assets/wechat-group.png" width="228" alt="Kalino WeChat group QR code"></a></td>
+    <td align="center"><a href="https://discord.gg/kyXrFkHJn"><img src=".github/assets/discord-badge-en.svg" width="228" alt="Join Discord"></a></td>
+    <td align="center"><a href=".github/assets/qq-group.png"><img src=".github/assets/qq-group.png" width="228" alt="QR code for Kalino QQ group 662910899"></a></td>
+  </tr>
+  <tr>
+    <td align="center">Scan before Jan 6, 2027</td>
+    <td align="center">Expires Jan 29, 2027</td>
+    <td align="center">Group ID <strong>66291<wbr>0899</strong></td>
+  </tr>
+</table>
 
 ## Friendly Links
 

@@ -19,7 +19,7 @@
   <a href="https://heykalino.com/zh-cn/docs/#self-hosting"><img alt="Qwen" src="https://img.shields.io/badge/Qwen4-local-615CED?style=flat-square&logo=qwen&logoColor=white"></a>
 </p>
 
-<p align="center"><a href="#-动态">动态</a> · <a href="#快速开始">快速开始</a> · <a href="#榜单">榜单</a> · <a href="#应用场景">应用场景</a> · <a href="#选项">选项</a></p>
+<p align="center"><a href="#-动态">动态</a> · <a href="#快速开始">快速开始</a> · <a href="#榜单">榜单</a> · <a href="#应用场景">应用场景</a> · <a href="#选项">选项</a> · <a href="#交流反馈">交流反馈</a></p>
 
 <p align="center">
   <img alt="Kalino：一套内核，任意桌面，任意模型" src="poster_zh.svg" width="100%">
@@ -130,6 +130,28 @@ Kalino 像人一样在你的应用里点击、打字。中途改口，它马上�
 | `kalino update` | 按原来的安装方式更新到最新版 |
 | `kalino --lang zh` | 界面改用中文，不管系统是什么语言，以后都用（`en` 换回英文） |
 | `kalino --dangerously-skip-approvals send` | 发送前不再询问；也可以是 delete、pay 或 all |
+
+## 交流反馈
+
+欢迎大家加入 Kalino 社区！有任何问题或建议，都可以在群里反馈。
+
+<table>
+  <tr>
+    <th align="center" width="33%">微信群</th>
+    <th align="center" width="33%">Discord</th>
+    <th align="center" width="33%">QQ 群</th>
+  </tr>
+  <tr>
+    <td align="center"><a href="wechat-group.png"><img src="wechat-group.png" width="228" alt="Kalino 微信群二维码"></a></td>
+    <td align="center"><a href="https://discord.gg/kyXrFkHJn"><img src="discord-badge.svg" width="228" alt="加入 Discord"></a></td>
+    <td align="center"><a href="qq-group.png"><img src="qq-group.png" width="228" alt="Kalino QQ 群 662910899 二维码"></a></td>
+  </tr>
+  <tr>
+    <td align="center">2027 年 1 月 6 日前扫码</td>
+    <td align="center">2027 年 1 月 29 日到期</td>
+    <td align="center">群号 <strong>66291<wbr>0899</strong></td>
+  </tr>
+</table>
 
 ## Friendly Links
 
