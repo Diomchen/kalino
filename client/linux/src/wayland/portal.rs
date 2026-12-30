@@ -82,8 +82,17 @@ pub struct PortalSession {
     pub session_handle: OwnedObjectPath,
     pub stream_node_id: u32,
     pub logical_size: Option<(u32, u32)>,
+    pub position: (i32, i32),
     pub pipewire_fd: OwnedFd,
     pub has_input: bool,
+}
+
+/// Metadata parsed from the first entry of `RemoteDesktop.Start` `streams` (`a(ua{sv})`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StreamMetadata {
+    pub node_id: u32,
+    pub logical_size: Option<(u32, u32)>,
+    pub position: (i32, i32),
 }
 
 /// Abstraction over `org.freedesktop.portal.RemoteDesktop` input injection methods so
@@ -405,7 +414,7 @@ pub fn open_session_with_token_path(
         .unwrap_or(0);
     let has_input = (devices & (DEVICE_KEYBOARD | DEVICE_POINTER)) != 0;
 
-    let (stream_node_id, logical_size) = match extract_first_stream(&start_results) {
+    let stream = match extract_first_stream(&start_results) {
         Ok(stream) => stream,
         Err(e) => {
             abort_session();
@@ -430,8 +439,9 @@ pub fn open_session_with_token_path(
         PortalSession {
             conn,
             session_handle,
-            stream_node_id,
-            logical_size,
+            stream_node_id: stream.node_id,
+            logical_size: stream.logical_size,
+            position: stream.position,
             pipewire_fd,
             has_input,
         },
@@ -439,10 +449,11 @@ pub fn open_session_with_token_path(
     ))
 }
 
-/// Extract the first `(node_id, optional (width, height))` from `RemoteDesktop.Start` `streams`.
-fn extract_first_stream(
+/// Extract the first stream's node ID, optional logical `(width, height)`, and monitor origin
+/// `position` `(x, y)` (defaulting to `(0, 0)`) from `RemoteDesktop.Start` `streams` (`a(ua{sv})`).
+pub(crate) fn extract_first_stream(
     results: &HashMap<String, OwnedValue>,
-) -> Result<(u32, Option<(u32, u32)>), PortalError> {
+) -> Result<StreamMetadata, PortalError> {
     let streams_val = results
         .get("streams")
         .ok_or_else(|| PortalError::Failed("Portal Start returned no ScreenCast streams".into()))?;
@@ -463,7 +474,18 @@ fn extract_first_stream(
             None
         }
     });
-    Ok((node_id, logical_size))
+    let position = props
+        .get("position")
+        .and_then(|v| {
+            let pos: (i32, i32) = v.try_clone().ok()?.try_into().ok()?;
+            Some(pos)
+        })
+        .unwrap_or((0, 0));
+    Ok(StreamMetadata {
+        node_id,
+        logical_size,
+        position,
+    })
 }
 
 /// Spawn a background thread listening for `org.freedesktop.portal.Session::Closed`.
@@ -556,5 +578,77 @@ mod tests {
         if let Some(dir) = path.parent() {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    fn make_streams_results(
+        streams: Vec<(u32, HashMap<String, OwnedValue>)>,
+    ) -> HashMap<String, OwnedValue> {
+        let mut results = HashMap::new();
+        let val = OwnedValue::try_from(Value::from(streams)).unwrap();
+        results.insert("streams".to_string(), val);
+        results
+    }
+
+    #[test]
+    fn extract_first_stream_parses_size_and_positive_negative_and_missing_position() {
+        // Positive multi-monitor offset (e.g. secondary display to the right of 1920x1080 primary)
+        let mut props = HashMap::new();
+        props.insert("size".into(), OwnedValue::try_from(Value::from((2560i32, 1440i32))).unwrap());
+        props.insert("position".into(), OwnedValue::try_from(Value::from((1920i32, 0i32))).unwrap());
+        let results = make_streams_results(vec![(42, props)]);
+        let meta = extract_first_stream(&results).unwrap();
+        assert_eq!(
+            meta,
+            StreamMetadata {
+                node_id: 42,
+                logical_size: Some((2560, 1440)),
+                position: (1920, 0),
+            }
+        );
+
+        // Negative multi-monitor offset (e.g. secondary display to the left/above primary)
+        let mut neg_props = HashMap::new();
+        neg_props.insert("size".into(), OwnedValue::try_from(Value::from((1920i32, 1080i32))).unwrap());
+        neg_props.insert("position".into(), OwnedValue::try_from(Value::from((-1920i32, -240i32))).unwrap());
+        let neg_results = make_streams_results(vec![(77, neg_props)]);
+        let neg_meta = extract_first_stream(&neg_results).unwrap();
+        assert_eq!(
+            neg_meta,
+            StreamMetadata {
+                node_id: 77,
+                logical_size: Some((1920, 1080)),
+                position: (-1920, -240),
+            }
+        );
+
+        // Missing position defaults to (0, 0), and non-positive size yields None
+        let mut no_pos_props = HashMap::new();
+        no_pos_props.insert("size".into(), OwnedValue::try_from(Value::from((1280i32, 720i32))).unwrap());
+        let no_pos_meta = extract_first_stream(&make_streams_results(vec![(9, no_pos_props)])).unwrap();
+        assert_eq!(
+            no_pos_meta,
+            StreamMetadata {
+                node_id: 9,
+                logical_size: Some((1280, 720)),
+                position: (0, 0),
+            }
+        );
+
+        let mut bad_size_props = HashMap::new();
+        bad_size_props.insert("size".into(), OwnedValue::try_from(Value::from((0i32, 1080i32))).unwrap());
+        bad_size_props.insert("position".into(), OwnedValue::try_from(Value::from((100i32, 200i32))).unwrap());
+        let bad_size_meta = extract_first_stream(&make_streams_results(vec![(11, bad_size_props)])).unwrap();
+        assert_eq!(
+            bad_size_meta,
+            StreamMetadata {
+                node_id: 11,
+                logical_size: None,
+                position: (100, 200),
+            }
+        );
+
+        // Empty or missing streams must fail
+        assert!(extract_first_stream(&make_streams_results(vec![])).is_err());
+        assert!(extract_first_stream(&HashMap::new()).is_err());
     }
 }

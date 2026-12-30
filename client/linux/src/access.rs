@@ -333,6 +333,7 @@ pub struct Near {
     pub reach: i32,
     pub budget: Option<Duration>,
     pub screen: (i32, i32),
+    pub origin: (i32, i32),
     pub whole: bool,
 }
 
@@ -411,7 +412,7 @@ fn nearby<A: Atspi>(
     if ask.whole {
         roots.extend(popups(bus, &app, &window, start, limit)?);
     }
-    let screen = (0, 0, ask.screen.0, ask.screen.1);
+    let screen = (ask.origin.0, ask.origin.1, ask.screen.0, ask.screen.1);
     let mut pending: VecDeque<(Node, (i32, i32, i32, i32), bool, usize)> =
         roots.iter().enumerate().map(|(i, r)| (r.clone(), screen, true, i)).collect();
     let mut result = Vec::new();
@@ -628,6 +629,7 @@ fn listed<A: Atspi>(
     bus: &A,
     at: Option<(i32, i32, &str)>,
     screen: (f64, f64),
+    origin: (i32, i32),
     clear: Clear,
     until: Instant,
     front: &Mutex<Option<(String, Node, Node)>>,
@@ -667,7 +669,12 @@ fn listed<A: Atspi>(
     let page = bus.embeds(&window).ok().and_then(|p| p.into_iter().find(real));
     let tree = Window::new(bus, &there, &shown, page.clone());
     let tops = shown.into_iter().chain(page).chain(std::iter::once(window)).collect();
-    Ok(controls::elements(&tree, tops, Area { x: 0.0, y: 0.0, w: screen.0, h: screen.1 }, until))
+    Ok(controls::elements(
+        &tree,
+        tops,
+        Area { x: f64::from(origin.0), y: f64::from(origin.1), w: screen.0, h: screen.1 },
+        until,
+    ))
 }
 
 /// What an action by a ref of the list comes to: a click at a point (the control's middle, as it shows now), or
@@ -694,9 +701,9 @@ fn top<A: Atspi>(bus: &A, n: &Node) -> Option<Node> {
 /// Where a click on `n` lands on it now: the middle of the part of it that shows (within its window and the screen),
 /// where the window's own answer at that point is it, and no other window lies over it there (`clear`, by the
 /// window's name; one of the app's popups lies over the windows of X). None where no such point is.
-fn landing<A: Atspi>(bus: &A, n: &Node, screen: (f64, f64), clear: Clear) -> Option<(f64, f64)> {
+fn landing<A: Atspi>(bus: &A, n: &Node, screen: (f64, f64), origin: (i32, i32), clear: Clear) -> Option<(f64, f64)> {
     let top = top(bus, n)?;
-    let whole = Area { x: 0.0, y: 0.0, w: screen.0, h: screen.1 };
+    let whole = Area { x: f64::from(origin.0), y: f64::from(origin.1), w: screen.0, h: screen.1 };
     let shown = area(bus.extents(n).ok()?)?.within(&area(bus.extents(&top).ok()?)?).within(&whole);
     if shown.w <= 0.0 || shown.h <= 0.0 {
         return None;
@@ -717,17 +724,18 @@ fn act<A: Atspi>(
     n: &Node,
     a: &Action,
     screen: (f64, f64),
+    origin: (i32, i32),
     clear: Clear,
 ) -> std::result::Result<Acted, Error> {
     let first = || bus.actions(n).map_or(false, |all| !all.is_empty()) && bus.act(n, 0).unwrap_or(false);
-    let land = |why: &str| match landing(bus, n, screen, clear) {
+    let land = |why: &str| match landing(bus, n, screen, origin, clear) {
         Some((x, y)) => Ok(Acted::At(x, y)),
         None => unable(format!("{} cannot be clicked: {why}", a.target)),
     };
     match a.kind.as_str() {
         "click" => {
             let plain = a.string("button").map_or(true, |b| b.is_empty() || b == "left") && a.int("count").unwrap_or(1) == 1;
-            match landing(bus, n, screen, clear) {
+            match landing(bus, n, screen, origin, clear) {
                 Some((x, y)) => Ok(Acted::At(x, y)),
                 None if plain && first() => Ok(Acted::Done),
                 None => land("something lies over it, or it does not show"),
@@ -859,11 +867,17 @@ impl Access {
     /// `at` is `Some`, or by AT-SPI2 active window when `at` is `None`), with whether the reading
     /// was cut short; each control with its ref, held across readings (controls::Refs). Nothing
     /// where there is no accessibility bus, as before there was a list.
-    pub fn elements(&self, at: Option<(i32, i32, &str)>, screen: (f64, f64), clear: Clear) -> (Vec<Value>, bool) {
+    pub fn elements(
+        &self,
+        at: Option<(i32, i32, &str)>,
+        screen: (f64, f64),
+        origin: (i32, i32),
+        clear: Clear,
+    ) -> (Vec<Value>, bool) {
         let until = Instant::now() + controls::elements_budget(std::env::consts::OS);
         #[cfg(test)]
         if let Some(mock) = &self.mock {
-            return match listed(mock, at, screen, clear, until, &self.front) {
+            return match listed(mock, at, screen, origin, clear, until, &self.front) {
                 Ok(read) => self.keep(read),
                 Err(_) => (Vec::new(), false),
             };
@@ -875,7 +889,7 @@ impl Access {
         let Some(c) = conn.as_ref() else {
             return (Vec::new(), false);
         };
-        match listed(&Dbus(c), at, screen, clear, until, &self.front) {
+        match listed(&Dbus(c), at, screen, origin, clear, until, &self.front) {
             Ok(read) => self.keep(read),
             Err(_) => {
                 *conn = None;
@@ -894,13 +908,19 @@ impl Access {
 
     /// What an action whose target is a ref of the list comes to (act): stale where the last readings did not give
     /// it, unable where there is no accessibility bus.
-    pub fn act(&self, a: &Action, screen: (f64, f64), clear: Clear) -> std::result::Result<Acted, Error> {
+    pub fn act(
+        &self,
+        a: &Action,
+        screen: (f64, f64),
+        origin: (i32, i32),
+        clear: Clear,
+    ) -> std::result::Result<Acted, Error> {
         let Some(n) = self.refs.node(&a.target) else {
             return stale(&a.target);
         };
         #[cfg(test)]
         if let Some(mock) = &self.mock {
-            return act(mock, &n, a, screen, clear);
+            return act(mock, &n, a, screen, origin, clear);
         }
         let mut conn = self.conn.lock().unwrap();
         if conn.is_none() {
@@ -909,7 +929,7 @@ impl Access {
         let Some(c) = conn.as_ref() else {
             return unable("no accessibility bus to reach the control by");
         };
-        act(&Dbus(c), &n, a, screen, clear)
+        act(&Dbus(c), &n, a, screen, origin, clear)
     }
 }
 
@@ -1202,7 +1222,7 @@ pub(crate) mod tests {
         let (bus, _, _) = FakeBus::sample_two_windows();
         let front = Mutex::new(None);
         let until = Instant::now() + Duration::from_secs(2);
-        let (items, complete) = listed(&bus, None, (1920.0, 1080.0), &|_, _, _| true, until, &front).unwrap();
+        let (items, complete) = listed(&bus, None, (1920.0, 1080.0), (0, 0), &|_, _, _| true, until, &front).unwrap();
         assert!(complete);
         let labels: Vec<&str> = items.iter().map(|(_, c, _)| c.label.as_str()).collect();
         assert!(labels.contains(&"Submit"));
@@ -1216,6 +1236,7 @@ pub(crate) mod tests {
             reach: 3000,
             budget: Some(Duration::from_secs(1)),
             screen: (1920, 1080),
+            origin: (0, 0),
             whole: true,
         };
         let (items, partial) = nearby(&bus, -1, -1, "", &ask, Instant::now()).unwrap();

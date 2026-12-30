@@ -713,6 +713,7 @@ struct CacheInner {
     frame: Option<Frame>,
     logical_size: Option<(u32, u32)>,
     stream_size: Option<(u32, u32)>,
+    position: (i32, i32),
     streaming: bool,
 }
 
@@ -730,6 +731,7 @@ impl FrameCache {
                 frame: None,
                 logical_size: None,
                 stream_size: None,
+                position: (0, 0),
                 streaming: false,
             }),
             cond: Condvar::new(),
@@ -738,11 +740,21 @@ impl FrameCache {
     }
 
     pub fn set_logical_size(&self, size: Option<(u32, u32)>) {
-        self.inner.lock().unwrap().logical_size = size;
+        self.inner.lock().unwrap().logical_size = size.filter(|&(w, h)| w > 0 && h > 0);
+    }
+
+    pub fn set_position(&self, position: (i32, i32)) {
+        self.inner.lock().unwrap().position = position;
+    }
+
+    pub fn screen_origin(&self) -> (i32, i32) {
+        self.inner.lock().unwrap().position
     }
 
     pub fn set_stream_size(&self, width: u32, height: u32) {
-        self.inner.lock().unwrap().stream_size = Some((width, height));
+        if width > 0 && height > 0 {
+            self.inner.lock().unwrap().stream_size = Some((width, height));
+        }
     }
 
     pub fn set_streaming(&self, streaming: bool) {
@@ -753,7 +765,9 @@ impl FrameCache {
     pub fn update_frame(&self, frame: Frame) {
         {
             let mut s = self.inner.lock().unwrap();
-            s.stream_size = Some((frame.width as u32, frame.height as u32));
+            if frame.width > 0 && frame.height > 0 {
+                s.stream_size = Some((frame.width as u32, frame.height as u32));
+            }
             s.frame = Some(frame);
         }
         self.cond.notify_all();
@@ -763,6 +777,9 @@ impl FrameCache {
     pub fn clear(&self) {
         let mut s = self.inner.lock().unwrap();
         s.frame = None;
+        s.logical_size = None;
+        s.stream_size = None;
+        s.position = (0, 0);
         s.streaming = false;
         self.cond.notify_all();
     }
@@ -784,12 +801,22 @@ impl FrameCache {
     }
 
     /// Logical screen dimensions `(width, height, scale)` from Portal / PipeWire negotiation.
+    ///
+    /// Handles integer (1x, 2x) and fractional (1.25x, 1.5x, 1.75x) HiDPI scaling by averaging
+    /// horizontal and vertical physical-to-logical ratios (minimizing integer rounding jitter)
+    /// and updates immediately when PipeWire renegotiates `SPA_PARAM_Format`.
     pub fn screen_size(&self) -> (f64, f64, f64) {
         let s = self.inner.lock().unwrap();
         match (s.logical_size, s.stream_size) {
-            (Some((lw, lh)), Some((pw, _))) if lw > 0 && lh > 0 => {
-                let scale = if pw > 0 { pw as f64 / lw as f64 } else { 1.0 };
-                (lw as f64, lh as f64, scale.max(1.0))
+            (Some((lw, lh)), Some((pw, ph))) if lw > 0 && lh > 0 => {
+                let scale = if pw > 0 && ph > 0 {
+                    let sx = pw as f64 / lw as f64;
+                    let sy = ph as f64 / lh as f64;
+                    ((sx + sy) * 0.5).max(1.0)
+                } else {
+                    1.0
+                };
+                (lw as f64, lh as f64, scale)
             }
             (Some((lw, lh)), None) if lw > 0 && lh > 0 => (lw as f64, lh as f64, 1.0),
             (None, Some((pw, ph))) if pw > 0 && ph > 0 => (pw as f64, ph as f64, 1.0),
@@ -1237,6 +1264,60 @@ mod tests {
 
         cache.clear();
         assert!(cache.latest(Duration::ZERO).is_none());
+        assert_eq!(cache.screen_size(), (0.0, 0.0, 1.0));
+        assert_eq!(cache.screen_origin(), (0, 0));
+    }
+
+    #[test]
+    fn frame_cache_screen_size_handles_integer_fractional_hidpi_and_dynamic_renegotiation() {
+        let cache = FrameCache::new();
+        cache.set_position((1920, -100));
+        assert_eq!(cache.screen_origin(), (1920, -100));
+
+        // 1x scaling
+        cache.set_logical_size(Some((1920, 1080)));
+        cache.set_stream_size(1920, 1080);
+        let (w, h, s) = cache.screen_size();
+        assert_eq!((w, h), (1920.0, 1080.0));
+        assert!((s - 1.0).abs() < 1e-6);
+
+        // Dynamic PipeWire format renegotiation to 2x HiDPI
+        cache.set_stream_size(3840, 2160);
+        let (w, h, s) = cache.screen_size();
+        assert_eq!((w, h), (1920.0, 1080.0));
+        assert!((s - 2.0).abs() < 1e-6);
+
+        // 1.25x fractional HiDPI (1080p logical 1536x864, physical 1920x1080)
+        cache.set_logical_size(Some((1536, 864)));
+        cache.set_stream_size(1920, 1080);
+        let (w, h, s) = cache.screen_size();
+        assert_eq!((w, h), (1536.0, 864.0));
+        assert!((s - 1.25).abs() < 1e-6);
+
+        // 1.5x fractional HiDPI (4K logical 2560x1440, physical 3840x2160)
+        cache.set_logical_size(Some((2560, 1440)));
+        cache.set_stream_size(3840, 2160);
+        let (w, h, s) = cache.screen_size();
+        assert_eq!((w, h), (2560.0, 1440.0));
+        assert!((s - 1.5).abs() < 1e-6);
+
+        // 1.75x fractional HiDPI (4K logical 2194x1234, physical 3840x2160)
+        cache.set_logical_size(Some((2194, 1234)));
+        cache.set_stream_size(3840, 2160);
+        let (w, h, s) = cache.screen_size();
+        assert_eq!((w, h), (2194.0, 1234.0));
+        assert!((s - 1.75).abs() < 0.01);
+
+        // Dynamic PipeWire format renegotiation without Portal logical_size
+        cache.set_logical_size(None);
+        cache.set_stream_size(1920, 1080);
+        assert_eq!(cache.screen_size(), (1920.0, 1080.0, 1.0));
+        cache.set_stream_size(2560, 1440);
+        assert_eq!(cache.screen_size(), (2560.0, 1440.0, 1.0));
+
+        // Zero dimensions are ignored rather than corrupting cached size
+        cache.set_stream_size(0, 0);
+        assert_eq!(cache.screen_size(), (2560.0, 1440.0, 1.0));
     }
 
     #[test]

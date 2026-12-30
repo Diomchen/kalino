@@ -6,7 +6,7 @@
 
 use super::portal::{PortalInput, AXIS_HORIZONTAL, AXIS_VERTICAL};
 use crate::ime;
-use crate::keysym::{modifier, symbol};
+use crate::keysym::{char_keysym, modifier, symbol};
 use kalino_agent_core::{
     action::{notches, Action},
     keys::{self, Typed},
@@ -15,7 +15,6 @@ use kalino_agent_core::{
 use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::Duration;
-use xkeysym::Keysym;
 
 /// Linux evdev pointer button codes (`linux/input-event-codes.h`).
 pub const BTN_LEFT: i32 = 0x110;
@@ -72,8 +71,11 @@ fn perform_with_delays(
     match kind {
         "type" => return type_text(&text("text"), portal),
         "key_down" | "key_up" => {
-            let sym = symbol(&text("key"))? as i32;
-            return portal.keyboard_keysym(sym, kind == "key_down");
+            let sym = symbol(&text("key"))?;
+            if sym == 0 {
+                return bad("unknown key");
+            }
+            return portal.keyboard_keysym(sym as i32, kind == "key_down");
         }
         "click" | "move" | "drag" | "mouse_down" | "mouse_up" | "keys" | "scroll" => (),
         _ => return unable(format!("unsupported Wayland action: {kind}")),
@@ -92,7 +94,10 @@ fn perform_with_delays(
 
     let point = if let Some((x, y)) = a.point() {
         let (w, h) = screen_size;
-        if w > 0.0 && h > 0.0 && (!(0.0..w).contains(&x) || !(0.0..h).contains(&y)) {
+        if !x.is_finite()
+            || !y.is_finite()
+            || (w > 0.0 && h > 0.0 && (!(0.0..w).contains(&x) || !(0.0..h).contains(&y)))
+        {
             return bad("point outside screen");
         }
         Some((x, y))
@@ -144,6 +149,10 @@ fn execute_body(
     if kind == "keys" {
         let mut pressed = Vec::with_capacity(syms.len());
         for &sym in syms {
+            if sym == 0 {
+                release_keys(portal, &pressed);
+                return bad("unknown key");
+            }
             let ks = sym as i32;
             if let Err(e) = portal.keyboard_keysym(ks, true) {
                 release_keys(portal, &pressed);
@@ -151,10 +160,18 @@ fn execute_body(
             }
             pressed.push(ks);
         }
+        let mut first_err = None;
         for &ks in pressed.iter().rev() {
-            portal.keyboard_keysym(ks, false)?;
+            if let Err(e) = portal.keyboard_keysym(ks, false) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
         }
-        return Ok(());
+        return match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        };
     }
 
     if kind == "drag" {
@@ -240,8 +257,19 @@ fn type_text(text: &str, portal: &dyn PortalInput) -> Result<(), Error> {
     let mut syms = Vec::new();
     for part in keys::typing(text) {
         match part {
-            Typed::Key(k) => syms.push(symbol(k)?),
-            Typed::Text(t) => syms.extend(t.chars().map(|ch| Keysym::from_char(ch).raw())),
+            Typed::Key(k) => {
+                let sym = symbol(k)?;
+                if sym != 0 {
+                    syms.push(sym);
+                }
+            }
+            Typed::Text(t) => {
+                for ch in t.chars() {
+                    if let Some(ks) = char_keysym(ch) {
+                        syms.push(ks);
+                    }
+                }
+            }
         }
     }
     for sym in syms {
@@ -257,7 +285,8 @@ mod tests {
     use super::*;
     use kalino_agent_core::wire::Json;
     use serde_json::json;
-    use xkeysym::key;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use xkeysym::{key, Keysym};
 
     #[derive(Debug, PartialEq)]
     enum Event {
@@ -461,5 +490,288 @@ mod tests {
             Duration::ZERO,
         )
         .is_err());
+
+        // Fractional HiDPI logical bounds (e.g. 1.25x on 1080p -> 1536x864 logical)
+        let hidpi_125 = (1536.0, 864.0);
+        assert!(perform_with_delays(
+            &action("move", json!({"x": 1535.5, "y": 863.5})),
+            &portal,
+            &pointer,
+            hidpi_125,
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .is_ok());
+        assert!(perform_with_delays(
+            &action("move", json!({"x": 1536.0, "y": 100.0})),
+            &portal,
+            &pointer,
+            hidpi_125,
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn type_text_handles_unicode_non_ascii_and_never_emits_nosymbol() {
+        let portal = MockPortal::default();
+        let pointer = Mutex::new((0.0, 0.0));
+        let screen = (1920.0, 1080.0);
+
+        // Mix Latin-1 accented, CJK, symbol, emoji, control char (\0), tab, and newline
+        perform_with_delays(
+            &action("type", json!({"text": "café中文€😀\0\t\n"})),
+            &portal,
+            &pointer,
+            screen,
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap();
+
+        let events = portal.take();
+        // Every emitted keysym must be non-zero (never NoSymbol)
+        for ev in &events {
+            if let Event::Keysym(ks, _) = ev {
+                assert_ne!(*ks, 0, "NotifyKeyboardKeysym must never receive NoSymbol (0)");
+            }
+        }
+        // Expected characters: c, a, f, é, 中, 文, €, 😀, Tab, Return (10 keys => 20 events)
+        let expected_syms: Vec<i32> = [
+            char_keysym('c').unwrap(),
+            char_keysym('a').unwrap(),
+            char_keysym('f').unwrap(),
+            char_keysym('é').unwrap(),
+            char_keysym('中').unwrap(),
+            char_keysym('文').unwrap(),
+            char_keysym('€').unwrap(),
+            char_keysym('😀').unwrap(),
+            key::Tab,
+            key::Return,
+        ]
+        .into_iter()
+        .map(|s| s as i32)
+        .collect();
+        let mut expected_events = Vec::with_capacity(expected_syms.len() * 2);
+        for ks in expected_syms {
+            expected_events.push(Event::Keysym(ks, true));
+            expected_events.push(Event::Keysym(ks, false));
+        }
+        assert_eq!(events, expected_events);
+    }
+
+    #[test]
+    fn modifier_chords_and_key_down_up_handle_function_and_navigation_keys() {
+        let portal = MockPortal::default();
+        let pointer = Mutex::new((0.0, 0.0));
+        let screen = (1920.0, 1080.0);
+
+        // ctrl+shift+t
+        perform_with_delays(
+            &action("keys", json!({"combo": "ctrl+shift+t"})),
+            &portal,
+            &pointer,
+            screen,
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap();
+        let ctrl = key::Control_L as i32;
+        let shift = key::Shift_L as i32;
+        let t = char_keysym('t').unwrap() as i32;
+        assert_eq!(
+            portal.take(),
+            vec![
+                Event::Keysym(ctrl, true),
+                Event::Keysym(shift, true),
+                Event::Keysym(t, true),
+                Event::Keysym(t, false),
+                Event::Keysym(shift, false),
+                Event::Keysym(ctrl, false),
+            ]
+        );
+
+        // super+left (modifier + navigation key)
+        perform_with_delays(
+            &action("keys", json!({"combo": "super+left"})),
+            &portal,
+            &pointer,
+            screen,
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap();
+        let super_l = key::Super_L as i32;
+        let left = key::Left as i32;
+        assert_eq!(
+            portal.take(),
+            vec![
+                Event::Keysym(super_l, true),
+                Event::Keysym(left, true),
+                Event::Keysym(left, false),
+                Event::Keysym(super_l, false),
+            ]
+        );
+
+        // alt+f4 (modifier + function key)
+        perform_with_delays(
+            &action("keys", json!({"combo": "alt+f4"})),
+            &portal,
+            &pointer,
+            screen,
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap();
+        let alt = key::Alt_L as i32;
+        let f4 = key::F4 as i32;
+        assert_eq!(
+            portal.take(),
+            vec![
+                Event::Keysym(alt, true),
+                Event::Keysym(f4, true),
+                Event::Keysym(f4, false),
+                Event::Keysym(alt, false),
+            ]
+        );
+
+        // Standalone super key
+        perform_with_delays(
+            &action("keys", json!({"combo": "super"})),
+            &portal,
+            &pointer,
+            screen,
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(
+            portal.take(),
+            vec![Event::Keysym(super_l, true), Event::Keysym(super_l, false)]
+        );
+
+        // key_down / key_up for PageUp, and rejecting control/unknown keys
+        perform_with_delays(
+            &action("key_down", json!({"key": "pageup"})),
+            &portal,
+            &pointer,
+            screen,
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap();
+        perform_with_delays(
+            &action("key_up", json!({"key": "pageup"})),
+            &portal,
+            &pointer,
+            screen,
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(
+            portal.take(),
+            vec![
+                Event::Keysym(key::Page_Up as i32, true),
+                Event::Keysym(key::Page_Up as i32, false),
+            ]
+        );
+        assert!(perform_with_delays(
+            &action("key_down", json!({"key": "\0"})),
+            &portal,
+            &pointer,
+            screen,
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .is_err());
+    }
+
+    struct FailingKeyPortal {
+        fail_on_call: usize,
+        calls: AtomicUsize,
+        events: Mutex<Vec<Event>>,
+    }
+
+    impl PortalInput for FailingKeyPortal {
+        fn pointer_motion_absolute(&self, x: f64, y: f64) -> Result<(), Error> {
+            self.events.lock().unwrap().push(Event::Motion(x, y));
+            Ok(())
+        }
+        fn pointer_button(&self, _button: i32, _pressed: bool) -> Result<(), Error> {
+            unable("simulated pointer error")
+        }
+        fn pointer_axis_discrete(&self, _axis: u32, _steps: i32) -> Result<(), Error> {
+            Ok(())
+        }
+        fn keyboard_keysym(&self, keysym: i32, pressed: bool) -> Result<(), Error> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == self.fail_on_call {
+                return unable("simulated keysym error");
+            }
+            self.events.lock().unwrap().push(Event::Keysym(keysym, pressed));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn releases_pressed_modifiers_on_chord_or_pointer_error() {
+        let pointer = Mutex::new((0.0, 0.0));
+        let screen = (1920.0, 1080.0);
+
+        // Fail on the 3rd keyboard_keysym call (pressing 't' in ctrl+shift+t):
+        // both Shift_L and Control_L must be released in reverse order.
+        let portal = FailingKeyPortal {
+            fail_on_call: 3,
+            calls: AtomicUsize::new(0),
+            events: Mutex::new(Vec::new()),
+        };
+        let res = perform_with_delays(
+            &action("keys", json!({"combo": "ctrl+shift+t"})),
+            &portal,
+            &pointer,
+            screen,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        assert!(res.is_err());
+        let ctrl = key::Control_L as i32;
+        let shift = key::Shift_L as i32;
+        assert_eq!(
+            *portal.events.lock().unwrap(),
+            vec![
+                Event::Keysym(ctrl, true),
+                Event::Keysym(shift, true),
+                Event::Keysym(shift, false),
+                Event::Keysym(ctrl, false),
+            ]
+        );
+
+        // Click with hold="ctrl+shift" where pointer_button fails must release both modifiers.
+        let portal2 = FailingKeyPortal {
+            fail_on_call: usize::MAX,
+            calls: AtomicUsize::new(0),
+            events: Mutex::new(Vec::new()),
+        };
+        let res2 = perform_with_delays(
+            &action("click", json!({"x": 50, "y": 50, "hold": "ctrl+shift"})),
+            &portal2,
+            &pointer,
+            screen,
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        assert!(res2.is_err());
+        assert_eq!(
+            *portal2.events.lock().unwrap(),
+            vec![
+                Event::Keysym(ctrl, true),
+                Event::Keysym(shift, true),
+                Event::Motion(50.0, 50.0),
+                Event::Keysym(shift, false),
+                Event::Keysym(ctrl, false),
+            ]
+        );
     }
 }
