@@ -5,7 +5,9 @@ mod audio;
 mod backend;
 mod desktop;
 mod ime;
+mod keysym;
 mod shell;
+mod wayland;
 mod x11;
 
 use crate::backend::{Backend, Session};
@@ -26,9 +28,7 @@ const TEAL: [u8; 3] = [0x20, 0x9d, 0x93];
 
 fn open_backend() -> Arc<dyn Backend> {
     match Session::detect() {
-        Session::Wayland => {
-            launch::fail("Kalino requires an X11 session; choose Xorg at login")
-        }
+        Session::Wayland => Arc::new(wayland::WaylandBackend::new()),
         Session::X11 => {
             Arc::new(x11::X11Backend::open().unwrap_or_else(|e| launch::fail(&e)))
         }
