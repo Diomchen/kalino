@@ -1,7 +1,7 @@
 //! The keyboard as X has it: the key that gives each character, with shift or without. A character on none of them
 //! (Chinese; ü on a US layout) is lent a key that has no use, and keeps it for a while: an application looks a key up
 //! when it gets to it, in the keymap as it is by then.
-use crate::screen::err;
+use super::screen::err;
 use kalino_agent_core::wire::{unable, Error};
 use std::{
     collections::HashMap,

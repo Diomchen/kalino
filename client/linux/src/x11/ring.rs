@@ -1,5 +1,5 @@
 //! A short-lived pointer mark with an empty input shape. Shares the capture lock with the screen's pictures.
-use crate::screen::Screen;
+use super::screen::Screen;
 use std::time::{Duration, Instant};
 use x11rb::{
     connection::Connection,

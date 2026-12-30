@@ -1,10 +1,7 @@
 use crate::access::{self, Access, Acted, Near};
 use crate::apps;
 use crate::audio;
-use crate::control::Control;
-use crate::input;
-use crate::marks::Marks;
-use crate::screen::Screen;
+use crate::backend::Backend;
 use kalino_agent_core::{
     action::Action,
     app::App,
@@ -14,80 +11,79 @@ use kalino_agent_core::{
     hand::obj,
     picture::{encode, Format},
     rest::Redraws,
-    wire::{unable, Error, Json},
+    wire::{Error, Json},
 };
 use serde_json::{json, Value};
 use std::process::{Command, Stdio};
-use std::sync::{atomic::Ordering::SeqCst, Arc, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub struct Linux {
-    pub screen: Arc<Screen>,
-    pub marks: Marks,
-    pub control: Arc<Control>,
+    pub backend: Arc<dyn Backend>,
     pub access: Access,
-    pub app: OnceLock<Arc<App>>,         // the window's side, where the agent has its window
+    pub app: OnceLock<Arc<App>>, // the window's side, where the agent has its window
 }
+
+impl Linux {
+    pub fn new(backend: Arc<dyn Backend>) -> Self {
+        Self {
+            backend,
+            access: Access::default(),
+            app: OnceLock::new(),
+        }
+    }
+}
+
 impl Desktop for Linux {
     fn generation(&self) -> u64 {
-        self.control.generation.load(SeqCst)
+        self.backend.generation()
     }
     fn observed(&self, generation: u64) {
-        self.control.observed.store(generation, SeqCst)
+        self.backend.observed(generation)
     }
     fn check_input(&self, generation: u64) -> Result<(), Error> {
-        if self.generation() != generation {
-            return unable("input interrupted");
-        }
-        self.control.check()
+        self.backend.check_input(generation)
     }
     fn redraws(&self) -> Option<Arc<Redraws>> {
-        self.screen.redraws.clone()
+        self.backend.redraws()
     }
     fn grab(&self) -> Result<Frame, Error> {
-        self.screen.grab()
+        self.backend.grab()
     }
     fn perform(&self, a: &Action) -> Result<(), Error> {
         if !a.target.is_empty() && matches!(a.kind.as_str(), "click" | "type" | "press" | "select" | "set_value") {
             return self.by_ref(a);
         }
-        let mut lent = self.control.action.lock().unwrap();
-        let mut run = || input::perform(a, &self.control, &mut lent, &self.screen);
-        let r = match a.kind.as_str() {
-            "click" | "move" | "drag" | "scroll" | "mouse_down" | "mouse_up" => {
-                self.screen.through(run)
-            }
-            _ => run(),
-        };
-        if lent.any() {
-            self.control.give_keys_back_later()
+        if a.kind == "activate_app" {
+            self.backend.check_input(self.backend.generation())?;
+            return apps::open(&a.string("app").unwrap_or_default(), self.backend.as_ref());
         }
-        if r.is_err() {
-            self.control.release_all()
-        } else if a.kind == "click" {
-            self.marks.click(a.point());
-        }
-        r
+        self.backend.perform(a)
     }
     fn composed(&self, f: &Frame, width: usize) -> Result<Frame, Error> {
-        Ok(self.screen.compose(f, width))
+        self.backend.compose(f, width)
     }
     fn encode(&self, f: &Frame, fmt: Format) -> Result<Vec<u8>, Error> {
         encode(f, fmt).map_err(Error::Unable)
     }
     fn windows(&self) -> Vec<Value> {
-        self.screen.windows()
+        self.backend.windows()
     }
     fn focus(&self) -> (String, String) {
-        self.screen.focus()
+        self.backend.focus()
     }
     fn reads_elements(&self) -> bool {
         true
     }
     /// The focused window's controls, with its app's open menus and popups, read through AT-SPI as the walk of
-    /// kalino_agent_core::controls reads them (Access::elements); nothing where the window cannot be told apart by
-    /// its title, as for GET /near.
+    /// kalino_agent_core::controls reads them (Access::elements). When the backend provides global window
+    /// geometry (X11), matches by unique title and checks cross-window occlusion; otherwise (Wayland),
+    /// discovers the active window directly via AT-SPI2.
     fn elements(&self) -> (Vec<Value>, bool) {
+        let (sw, sh, _) = self.screen();
+        if !self.backend.has_window_geometry() {
+            return self.access.elements(None, (sw, sh), &|_, _, _| true);
+        }
         let windows = self.windows();
         let Some(window) = self.focused(&windows) else {
             return (Vec::new(), false);
@@ -96,14 +92,20 @@ impl Desktop for Linux {
         if title.is_empty() || windows.iter().filter(|w| w["title"] == title).count() != 1 {
             return (Vec::new(), false);
         }
-        let (sw, sh, _) = self.screen();
         let middle = |p: &str, l: &str| (window[p].as_i64().unwrap_or(0) + window[l].as_i64().unwrap_or(0) / 2) as i32;
-        self.access.elements((middle("x", "w"), middle("y", "h"), title), (sw, sh), &|x, y, t| lands(&windows, x, y, t))
+        self.access.elements(
+            Some((middle("x", "w"), middle("y", "h"), title)),
+            (sw, sh),
+            &|x, y, t| lands(&windows, x, y, t),
+        )
     }
     fn reads_controls(&self) -> bool {
         true
     }
     fn element_at(&self, x: i32, y: i32) -> Option<Value> {
+        if !self.backend.has_window_geometry() {
+            return Some(self.access.read(x, y, "", None));
+        }
         let windows = self.windows();
         let title = front(&windows, x, y)
             .and_then(|w| w["title"].as_str())
@@ -113,10 +115,30 @@ impl Desktop for Linux {
     /// A reach that covers the screen reads the window with the keyboard's focus whole
     /// (controls::covers), from any point, NO_POINT too; never one of the agent's own.
     fn near(&self, x: i32, y: i32, reach: i32, budget: Option<Duration>) -> Option<Value> {
-        let windows = self.windows();
         let (sw, sh, _) = self.screen();
         let empty = || Some(json!({"near":[],"ms":0}));
         let whole = controls::covers(x.into(), y.into(), reach.into(), sw, sh);
+        if !self.backend.has_window_geometry() {
+            if !whole && (x < 0 || y < 0 || x as f64 >= sw || y as f64 >= sh || reach as f64 > sw) {
+                return empty();
+            }
+            let ask = Near { reach, budget, screen: (sw as i32, sh as i32), whole };
+            let mut answer = self.access.read(x, y, "", Some(ask));
+            if let Some(items) = answer["near"].as_array_mut() {
+                items.retain(|item| {
+                    if item[access::POPUP] == true {
+                        return true;
+                    }
+                    let (u, v) = frame_center(&item["frame"]);
+                    u >= 0 && v >= 0 && (u as f64) < sw && (v as f64) < sh
+                });
+                for item in items.iter_mut().filter_map(Value::as_object_mut) {
+                    item.shift_remove(access::POPUP);
+                }
+            }
+            return Some(answer);
+        }
+        let windows = self.windows();
         let found = if whole {
             self.focused(&windows)
         } else {
@@ -147,12 +169,7 @@ impl Desktop for Linux {
                 if item[access::POPUP] == true {
                     return true; // over the windows of X, where they cannot be told apart
                 }
-                let f = &item["frame"];
-                let center = |p: &str, w: &str| {
-                    (f[p].as_f64().unwrap_or_default() + f[w].as_f64().unwrap_or_default() * 0.5)
-                        .round_ties_even() as i32
-                };
-                let (u, v) = (center("x", "w"), center("y", "h"));
+                let (u, v) = frame_center(&item["frame"]);
                 u >= 0
                     && v >= 0
                     && (u as f64) < sw
@@ -166,14 +183,22 @@ impl Desktop for Linux {
         Some(answer)
     }
     fn screen(&self) -> (f64, f64, f64) {
-        let (w, h) = self.screen.size().unwrap_or_default();
-        (w.into(), h.into(), 1.)
+        self.backend.screen_size()
     }
     fn health(&self) -> Json {
-        obj(
-            json!({"platform":"Linux","apps":true,"dock":apps::dock(),"input":"xtest","missing":[],
-            "permissions":{"screen":true,"input":true,"microphone":self.has_microphone()}}),
-        )
+        let status = self.backend.health();
+        obj(json!({
+            "platform": "Linux",
+            "apps": true,
+            "dock": apps::dock(),
+            "input": status.input,
+            "missing": status.missing,
+            "permissions": {
+                "screen": status.screen,
+                "input": status.input_ready,
+                "microphone": self.has_microphone()
+            }
+        }))
     }
     fn show(&self, what: &Json) {
         if let Some(app) = self.app.get() {
@@ -210,9 +235,14 @@ impl Linux {
     /// it shows (a press, a select or typing that AT-SPI cannot do there clicks it too, plainly), or what AT-SPI does
     /// to it; typing then goes where the keyboard is.
     fn by_ref(&self, a: &Action) -> Result<(), Error> {
-        let windows = self.windows();
         let (sw, sh, _) = self.screen();
-        if let Acted::At(x, y) = self.access.act(a, (sw, sh), &|x, y, t| lands(&windows, x, y, t))? {
+        let acted = if self.backend.has_window_geometry() {
+            let windows = self.windows();
+            self.access.act(a, (sw, sh), &|x, y, t| lands(&windows, x, y, t))?
+        } else {
+            self.access.act(a, (sw, sh), &|_, _, _| true)?
+        };
+        if let Acted::At(x, y) = acted {
             let mut click = Action::new("click", "", if a.kind == "click" { a.args.clone() } else { Json::new() });
             click.args.insert("x".into(), json!(x.round()));
             click.args.insert("y".into(), json!(y.round()));
@@ -226,6 +256,14 @@ impl Linux {
         }
         Ok(())
     }
+}
+
+fn frame_center(f: &Value) -> (i32, i32) {
+    let center = |p: &str, w: &str| {
+        (f[p].as_f64().unwrap_or_default() + f[w].as_f64().unwrap_or_default() * 0.5)
+            .round_ties_even() as i32
+    };
+    (center("x", "w"), center("y", "h"))
 }
 
 /// Whether a window is one of the agent's own.
@@ -247,4 +285,183 @@ fn front(windows: &[Value], x: i32, y: i32) -> Option<&Value> {
 fn holds(w: &Value, x: i64, y: i64) -> bool {
     let pos = |k: &str| w[k].as_i64().unwrap_or(0);
     (pos("x")..pos("x") + pos("w")).contains(&x) && (pos("y")..pos("y") + pos("h")).contains(&y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::access::tests::FakeBus;
+    use crate::backend::BackendHealth;
+    use kalino_agent_core::wire::unable;
+    use std::sync::Mutex;
+
+    struct MockBackend {
+        has_geometry: bool,
+        windows: Vec<Value>,
+        focus: (String, String),
+        health: BackendHealth,
+        performed: Mutex<Vec<Action>>,
+        takeover: bool,
+    }
+
+    impl MockBackend {
+        fn wayland() -> Self {
+            Self {
+                has_geometry: false,
+                windows: Vec::new(),
+                focus: Default::default(),
+                health: BackendHealth {
+                    input: "portal",
+                    screen: false,
+                    input_ready: true,
+                    missing: vec!["screen".into()],
+                },
+                performed: Mutex::new(Vec::new()),
+                takeover: false,
+            }
+        }
+
+        fn x11(windows: Vec<Value>, focus: (&str, &str)) -> Self {
+            Self {
+                has_geometry: true,
+                windows,
+                focus: (focus.0.into(), focus.1.into()),
+                health: BackendHealth {
+                    input: "xtest",
+                    screen: true,
+                    input_ready: true,
+                    missing: Vec::new(),
+                },
+                performed: Mutex::new(Vec::new()),
+                takeover: false,
+            }
+        }
+    }
+
+    impl Backend for MockBackend {
+        fn check_input(&self, _generation: u64) -> Result<(), Error> {
+            if self.takeover {
+                unable("user took over; observe again")
+            } else {
+                Ok(())
+            }
+        }
+        fn screen_size(&self) -> (f64, f64, f64) {
+            (1920.0, 1080.0, 1.0)
+        }
+        fn grab(&self) -> Result<Frame, Error> {
+            Frame::new(1, 1, vec![0, 0, 0, 255]).map_err(Error::Unable)
+        }
+        fn compose(&self, frame: &Frame, _width: usize) -> Result<Frame, Error> {
+            Ok(frame.clone())
+        }
+        fn perform(&self, action: &Action) -> Result<(), Error> {
+            self.performed.lock().unwrap().push(action.clone());
+            Ok(())
+        }
+        fn has_window_geometry(&self) -> bool {
+            self.has_geometry
+        }
+        fn windows(&self) -> Vec<Value> {
+            self.windows.clone()
+        }
+        fn focus(&self) -> (String, String) {
+            self.focus.clone()
+        }
+        fn health(&self) -> BackendHealth {
+            self.health.clone()
+        }
+    }
+
+    fn linux_with(backend: Arc<MockBackend>) -> Linux {
+        let (bus, _, _) = FakeBus::sample_two_windows();
+        Linux {
+            backend,
+            access: Access::with_mock(Arc::new(bus)),
+            app: OnceLock::new(),
+        }
+    }
+
+    #[test]
+    fn wayland_elements_and_by_ref_work_without_x11_window_geometry() {
+        let backend = Arc::new(MockBackend::wayland());
+        let linux = linux_with(backend.clone());
+
+        let (items, partial) = linux.elements();
+        assert!(!partial);
+        let submit = items
+            .iter()
+            .find(|v| v["label"] == "Submit")
+            .expect("Submit button should be discovered via AT-SPI2");
+        let target = submit["ref"].as_str().unwrap().to_string();
+
+        let action = Action::new("click", &target, Json::new());
+        linux.perform(&action).expect("by_ref click should succeed without X11 windows");
+
+        let performed = backend.performed.lock().unwrap();
+        assert_eq!(performed.len(), 1);
+        assert_eq!(performed[0].kind, "click");
+        assert_eq!(performed[0].point(), Some((150.0, 120.0)));
+    }
+
+    #[test]
+    fn wayland_element_at_and_near_work_without_x11_window_geometry() {
+        let backend = Arc::new(MockBackend::wayland());
+        let linux = linux_with(backend);
+
+        let at = linux.element_at(150, 120).unwrap();
+        let path = at["path"].as_array().unwrap();
+        assert_eq!(path[0], json!(["push button", "Submit"]));
+
+        let near = linux.near(-1, -1, 3000, Some(Duration::from_secs(1))).unwrap();
+        let items = near["near"].as_array().unwrap();
+        let labels: Vec<&str> = items.iter().filter_map(|v| v["label"].as_str()).collect();
+        assert!(labels.contains(&"Submit"));
+        assert!(labels.contains(&"Copy"));
+        // Internal POPUP marker must be stripped before returning to callers.
+        assert!(items.iter().all(|v| v.get(access::POPUP).is_none()));
+    }
+
+    #[test]
+    fn x11_near_preserves_window_occlusion_filtering() {
+        // An occluding window covers (0..300, 0..300) in front of Active Window.
+        let windows = vec![
+            json!({"id": "0x2", "app": "Cover", "title": "Cover", "x": 0, "y": 0, "w": 300, "h": 300, "pid": 99999}),
+            json!({"id": "0x1", "app": "ActiveApp", "title": "Active Window", "x": 0, "y": 0, "w": 800, "h": 600, "pid": 88888}),
+        ];
+        let backend = Arc::new(MockBackend::x11(windows, ("0x1", "ActiveApp")));
+        let linux = linux_with(backend);
+
+        let near = linux.near(-1, -1, 3000, Some(Duration::from_secs(1))).unwrap();
+        let items = near["near"].as_array().unwrap();
+        let labels: Vec<&str> = items.iter().filter_map(|v| v["label"].as_str()).collect();
+        // Submit at (150, 120) is occluded by Cover on X11, while popup item Copy remains visible.
+        assert!(!labels.contains(&"Submit"));
+        assert!(labels.contains(&"Copy"));
+    }
+
+    #[test]
+    fn health_surfaces_backend_readiness_and_missing_permissions() {
+        let backend = Arc::new(MockBackend::wayland());
+        let linux = linux_with(backend);
+
+        let health = linux.health();
+        assert_eq!(health["platform"], "Linux");
+        assert_eq!(health["input"], "portal");
+        assert_eq!(health["missing"], json!(["screen"]));
+        assert_eq!(health["permissions"]["screen"], false);
+        assert_eq!(health["permissions"]["input"], true);
+    }
+
+    #[test]
+    fn activate_app_checks_input_takeover_before_launching() {
+        let mut backend = MockBackend::wayland();
+        backend.takeover = true;
+        let linux = linux_with(Arc::new(backend));
+
+        let mut args = Json::new();
+        args.insert("app".into(), json!("Firefox"));
+        let action = Action::new("activate_app", "", args);
+        assert!(linux.perform(&action).is_err());
+    }
 }

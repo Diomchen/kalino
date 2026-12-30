@@ -37,9 +37,11 @@ const EMBEDS: u32 = 13;
 
 /// AT-SPI's state bits, as GetState gives them (its two words, the low one first).
 pub mod state {
+    pub const ACTIVE: u64 = 1 << 1;
     pub const CHECKED: u64 = 1 << 4;
     pub const EDITABLE: u64 = 1 << 7;
     pub const ENABLED: u64 = 1 << 8;
+    pub const FOCUSED: u64 = 1 << 12;
     pub const SELECTED: u64 = 1 << 23;
     pub const SENSITIVE: u64 = 1 << 24;
     pub const SHOWING: u64 = 1 << 25;
@@ -198,9 +200,12 @@ fn window<A: Atspi>(bus: &A, x: i32, y: i32, title: &str, start: Instant) -> Res
 }
 
 /// The window of that title at (x, y), with the application it is of.
+/// When `title` is empty (e.g. on Wayland without global window stacking), prefers a showing window
+/// containing `(x, y)` that carries AT-SPI's `ACTIVE` state.
 fn window_of<A: Atspi>(bus: &A, x: i32, y: i32, title: &str, start: Instant) -> Result<Option<(Node, Node)>> {
     let apps = bus.children(&registry())?;
     let mut chosen = None;
+    let mut fallback = None;
     'apps: for app in apps {
         if start.elapsed() > TIMEOUT {
             break;
@@ -212,17 +217,67 @@ fn window_of<A: Atspi>(bus: &A, x: i32, y: i32, title: &str, start: Instant) -> 
             if start.elapsed() > TIMEOUT {
                 break 'apps;
             }
-            let name = bus.name(&w).unwrap_or_default();
-            if !title.is_empty() && name != title {
-                continue;
-            }
-            if bus.contains(&w, x, y).unwrap_or(false) {
-                chosen = Some((app.clone(), w));
-                break 'apps;
+            if !title.is_empty() {
+                let name = bus.name(&w).unwrap_or_default();
+                if name != title {
+                    continue;
+                }
+                if bus.contains(&w, x, y).unwrap_or(false) {
+                    chosen = Some((app.clone(), w));
+                    break 'apps;
+                }
+            } else if bus.contains(&w, x, y).unwrap_or(false) {
+                let states = bus.states(&w).ok();
+                if states.is_some_and(|s| s & (SHOWING | VISIBLE) != SHOWING | VISIBLE) {
+                    continue;
+                }
+                if states.is_some_and(|s| s & ACTIVE != 0) {
+                    chosen = Some((app.clone(), w));
+                    break 'apps;
+                }
+                if fallback.is_none() {
+                    fallback = Some((app.clone(), w));
+                }
             }
         }
     }
-    Ok(chosen)
+    Ok(chosen.or(fallback))
+}
+
+/// The active (or focused) showing top-level window discovered directly via AT-SPI2, without
+/// requiring X11 window stacking or geometry.
+fn active_window<A: Atspi>(bus: &A, start: Instant) -> Result<Option<(Node, Node)>> {
+    let apps = bus.children(&registry())?;
+    let mut fallback = None;
+    'apps: for app in apps {
+        if start.elapsed() > TIMEOUT {
+            break;
+        }
+        let Ok(windows) = bus.children(&app) else {
+            continue;
+        };
+        for w in windows {
+            if start.elapsed() > TIMEOUT {
+                break 'apps;
+            }
+            if !real(&w) {
+                continue;
+            }
+            let Ok(states) = bus.states(&w) else {
+                continue;
+            };
+            if states & SHOWING == 0 || states & VISIBLE == 0 {
+                continue;
+            }
+            if states & ACTIVE != 0 {
+                return Ok(Some((app.clone(), w)));
+            }
+            if states & FOCUSED != 0 && fallback.is_none() {
+                fallback = Some((app.clone(), w));
+            }
+        }
+    }
+    Ok(fallback)
 }
 
 fn path<A: Atspi>(bus: &A, x: i32, y: i32, title: &str) -> Result<Vec<(String, String)>> {
@@ -334,8 +389,21 @@ fn nearby<A: Atspi>(
     ask: &Near,
     start: Instant,
 ) -> Result<(Vec<Value>, bool)> {
-    let Some((app, window)) = window_of(bus, x, y, title, start)? else {
+    let found = if title.is_empty() && ask.whole {
+        active_window(bus, start)?
+    } else {
+        window_of(bus, x, y, title, start)?
+    };
+    let Some((app, window)) = found else {
         return Ok((vec![], false));
+    };
+    let (x, y) = if title.is_empty() && ask.whole {
+        match bus.extents(&window) {
+            Ok((l, t, w, h)) if w > 0 && h > 0 => (l + w / 2, t + h / 2),
+            _ => (x, y),
+        }
+    } else {
+        (x, y)
     };
     let (reach, limit) = (ask.reach, ask.budget.unwrap_or(TIMEOUT * 3));
     let ended = |result: Vec<Value>| Ok(if ask.budget.is_some() { (result, true) } else { (vec![], false) });
@@ -552,32 +620,48 @@ impl<A: Atspi> Tree for Window<'_, A> {
 /// Whether a click at (x, y) lands in the window of that title, no other one lying over it there (the X windows').
 pub type Clear<'a> = &'a dyn Fn(f64, f64, &str) -> bool;
 
-/// The list of the front window's controls (controls::elements): the window of that title at (x, y), the page it shows
-/// first, and its app's open menus and popups, read until `until` on a screen `screen` wide and high. The window is
-/// looked for where `front` says the last reading found it, then among every app's. Nothing where there is no such
-/// window.
+/// The list of the front window's controls (controls::elements): when `at` gives a window's point
+/// and title (from X11 geometry), the window is looked for where `front` says the last reading
+/// found it, then among every app's; when `at` is `None` (no global window geometry, e.g. Wayland),
+/// the active showing window is located directly via AT-SPI2. Nothing where there is no such window.
 fn listed<A: Atspi>(
     bus: &A,
-    (x, y, title): (i32, i32, &str),
+    at: Option<(i32, i32, &str)>,
     screen: (f64, f64),
     clear: Clear,
     until: Instant,
     front: &Mutex<Option<(String, Node, Node)>>,
 ) -> Result<(Vec<(Node, Control, Details)>, bool)> {
     let start = Instant::now();
-    // the window found again where the last reading found it: one question in place of one or more for every app
-    let known = front.lock().unwrap().clone().filter(|(t, _, w)| t == title && bus.contains(w, x, y).unwrap_or(false))
-        .map(|(_, a, w)| (a, w));
-    let found = match known {
-        Some(f) => Some(f),
-        None => window_of(bus, x, y, title, start)?,
+    let (found, title) = match at {
+        Some((x, y, title)) => {
+            // the window found again where the last reading found it: one question in place of one or more for every app
+            let known = front
+                .lock()
+                .unwrap()
+                .clone()
+                .filter(|(t, _, w)| t == title && bus.contains(w, x, y).unwrap_or(false))
+                .map(|(_, a, w)| (a, w));
+            let found = match known {
+                Some(f) => Some(f),
+                None => window_of(bus, x, y, title, start)?,
+            };
+            (found, title.to_string())
+        }
+        None => match active_window(bus, start)? {
+            Some((a, w)) => {
+                let title = bus.name(&w).unwrap_or_default();
+                (Some((a, w)), title)
+            }
+            None => (None, String::new()),
+        },
     };
     let Some((app, window)) = found else {
         return Ok((Vec::new(), true));
     };
-    *front.lock().unwrap() = Some((title.to_string(), app.clone(), window.clone()));
+    *front.lock().unwrap() = Some((title.clone(), app.clone(), window.clone()));
     let shown = popups(bus, &app, &window, start, until.saturating_duration_since(start))?;
-    let there = |x: f64, y: f64| clear(x, y, title);
+    let there = |x: f64, y: f64| clear(x, y, &title);
     // what lies on top read first (the app's open menus and popups), then the page the window shows, then the window's
     // own: a browser's tool bars and menus take the time before the page otherwise
     let page = bus.embeds(&window).ok().and_then(|p| p.into_iter().find(real));
@@ -690,31 +774,77 @@ fn act<A: Atspi>(
 #[derive(Default)]
 pub struct Access {
     conn: Mutex<Option<Connection>>,
+    #[cfg(test)]
+    mock: Option<std::sync::Arc<dyn Atspi + Send + Sync>>,
     refs: Refs<Node>,
     front: Mutex<Option<(String, Node, Node)>>,  // the last reading's window: its title, its app, it
 }
 
+#[cfg(test)]
+impl Atspi for std::sync::Arc<dyn Atspi + Send + Sync> {
+    fn children(&self, n: &Node) -> Result<Vec<Node>> { (**self).children(n) }
+    fn child_count(&self, n: &Node) -> Result<i32> { (**self).child_count(n) }
+    fn parent(&self, n: &Node) -> Result<Node> { (**self).parent(n) }
+    fn role(&self, n: &Node) -> Result<String> { (**self).role(n) }
+    fn name(&self, n: &Node) -> Result<String> { (**self).name(n) }
+    fn description(&self, n: &Node) -> Result<String> { (**self).description(n) }
+    fn states(&self, n: &Node) -> Result<u64> { (**self).states(n) }
+    fn interfaces(&self, n: &Node) -> Result<Vec<String>> { (**self).interfaces(n) }
+    fn embeds(&self, n: &Node) -> Result<Vec<Node>> { (**self).embeds(n) }
+    fn extents(&self, n: &Node) -> Result<(i32, i32, i32, i32)> { (**self).extents(n) }
+    fn contains(&self, n: &Node, x: i32, y: i32) -> Result<bool> { (**self).contains(n, x, y) }
+    fn at_point(&self, n: &Node, x: i32, y: i32) -> Result<Node> { (**self).at_point(n, x, y) }
+    fn actions(&self, n: &Node) -> Result<Vec<String>> { (**self).actions(n) }
+    fn act(&self, n: &Node, index: i32) -> Result<bool> { (**self).act(n, index) }
+    fn text(&self, n: &Node, most: i32) -> Result<String> { (**self).text(n, most) }
+    fn value(&self, n: &Node) -> Result<f64> { (**self).value(n) }
+    fn set_text(&self, n: &Node, text: &str) -> Result<bool> { (**self).set_text(n, text) }
+    fn set_value(&self, n: &Node, value: f64) -> Result<()> { (**self).set_value(n, value) }
+    fn focus(&self, n: &Node) -> Result<bool> { (**self).focus(n) }
+    fn index(&self, n: &Node) -> Result<i32> { (**self).index(n) }
+    fn select(&self, holder: &Node, index: i32) -> Result<bool> { (**self).select(holder, index) }
+}
+
 impl Access {
+    #[cfg(test)]
+    pub fn with_mock(mock: std::sync::Arc<dyn Atspi + Send + Sync>) -> Self {
+        Self {
+            conn: Mutex::default(),
+            mock: Some(mock),
+            refs: Refs::default(),
+            front: Mutex::default(),
+        }
+    }
+
     /// GET /element's answer at (x, y) in the window of that title, or with `near`, GET /near's.
     pub fn read(&self, x: i32, y: i32, title: &str, near: Option<Near>) -> Value {
         let start = Instant::now();
-        let mut conn = self.conn.lock().unwrap();
-        if conn.is_none() {
-            *conn = bus().ok()
-        }
         let mut partial = false;
-        let result = conn.as_ref().and_then(|c| {
-            let bus = Dbus(c);
+        let mut run = |bus: &dyn Atspi| -> Option<Value> {
             match &near {
-                Some(ask) => nearby(&bus, x, y, title, ask, start)
+                Some(ask) => nearby(&DynBus(bus), x, y, title, ask, start)
                     .map(|(items, cut)| {
                         partial = cut;
                         json!(items)
                     })
                     .ok(),
-                None => path(&bus, x, y, title).map(|items| json!(items)).ok(),
+                None => path(&DynBus(bus), x, y, title).map(|items| json!(items)).ok(),
             }
-        });
+        };
+        #[cfg(test)]
+        if let Some(mock) = &self.mock {
+            let result = run(mock.as_ref());
+            let mut answer = json!({(if near.is_some() {"near"} else {"path"}):result.unwrap_or(json!([])),"ms":start.elapsed().as_secs_f64()*1000.0});
+            if partial {
+                answer[controls::PARTIAL] = json!(true);
+            }
+            return answer;
+        }
+        let mut conn = self.conn.lock().unwrap();
+        if conn.is_none() {
+            *conn = bus().ok()
+        }
+        let result = conn.as_ref().and_then(|c| run(&Dbus(c)));
         if result.is_none() {
             *conn = None
         }
@@ -725,11 +855,19 @@ impl Access {
         answer
     }
 
-    /// GET /elements' list (controls::elements_json) of the window of that title round (x, y), with whether the
-    /// reading was cut short; each control with its ref, held across readings (controls::Refs). Nothing where there
-    /// is no accessibility bus, as before there was a list.
-    pub fn elements(&self, at: (i32, i32, &str), screen: (f64, f64), clear: Clear) -> (Vec<Value>, bool) {
+    /// GET /elements' list (controls::elements_json) of the front window (by X11 point/title when
+    /// `at` is `Some`, or by AT-SPI2 active window when `at` is `None`), with whether the reading
+    /// was cut short; each control with its ref, held across readings (controls::Refs). Nothing
+    /// where there is no accessibility bus, as before there was a list.
+    pub fn elements(&self, at: Option<(i32, i32, &str)>, screen: (f64, f64), clear: Clear) -> (Vec<Value>, bool) {
         let until = Instant::now() + controls::elements_budget(std::env::consts::OS);
+        #[cfg(test)]
+        if let Some(mock) = &self.mock {
+            return match listed(mock, at, screen, clear, until, &self.front) {
+                Ok(read) => self.keep(read),
+                Err(_) => (Vec::new(), false),
+            };
+        }
         let mut conn = self.conn.lock().unwrap();
         if conn.is_none() {
             *conn = bus().ok()
@@ -760,6 +898,10 @@ impl Access {
         let Some(n) = self.refs.node(&a.target) else {
             return stale(&a.target);
         };
+        #[cfg(test)]
+        if let Some(mock) = &self.mock {
+            return act(mock, &n, a, screen, clear);
+        }
         let mut conn = self.conn.lock().unwrap();
         if conn.is_none() {
             *conn = bus().ok()
@@ -768,5 +910,318 @@ impl Access {
             return unable("no accessibility bus to reach the control by");
         };
         act(&Dbus(c), &n, a, screen, clear)
+    }
+}
+
+struct DynBus<'a>(&'a dyn Atspi);
+
+impl Atspi for DynBus<'_> {
+    fn children(&self, n: &Node) -> Result<Vec<Node>> { self.0.children(n) }
+    fn child_count(&self, n: &Node) -> Result<i32> { self.0.child_count(n) }
+    fn parent(&self, n: &Node) -> Result<Node> { self.0.parent(n) }
+    fn role(&self, n: &Node) -> Result<String> { self.0.role(n) }
+    fn name(&self, n: &Node) -> Result<String> { self.0.name(n) }
+    fn description(&self, n: &Node) -> Result<String> { self.0.description(n) }
+    fn states(&self, n: &Node) -> Result<u64> { self.0.states(n) }
+    fn interfaces(&self, n: &Node) -> Result<Vec<String>> { self.0.interfaces(n) }
+    fn embeds(&self, n: &Node) -> Result<Vec<Node>> { self.0.embeds(n) }
+    fn extents(&self, n: &Node) -> Result<(i32, i32, i32, i32)> { self.0.extents(n) }
+    fn contains(&self, n: &Node, x: i32, y: i32) -> Result<bool> { self.0.contains(n, x, y) }
+    fn at_point(&self, n: &Node, x: i32, y: i32) -> Result<Node> { self.0.at_point(n, x, y) }
+    fn actions(&self, n: &Node) -> Result<Vec<String>> { self.0.actions(n) }
+    fn act(&self, n: &Node, index: i32) -> Result<bool> { self.0.act(n, index) }
+    fn text(&self, n: &Node, most: i32) -> Result<String> { self.0.text(n, most) }
+    fn value(&self, n: &Node) -> Result<f64> { self.0.value(n) }
+    fn set_text(&self, n: &Node, text: &str) -> Result<bool> { self.0.set_text(n, text) }
+    fn set_value(&self, n: &Node, value: f64) -> Result<()> { self.0.set_value(n, value) }
+    fn focus(&self, n: &Node) -> Result<bool> { self.0.focus(n) }
+    fn index(&self, n: &Node) -> Result<i32> { self.0.index(n) }
+    fn select(&self, holder: &Node, index: i32) -> Result<bool> { self.0.select(holder, index) }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[derive(Clone)]
+    pub(crate) struct FakeNode {
+        pub parent: Option<Node>,
+        pub children: Vec<Node>,
+        pub role: String,
+        pub name: String,
+        pub states: u64,
+        pub extents: (i32, i32, i32, i32),
+        pub interfaces: Vec<String>,
+        pub actions: Vec<String>,
+    }
+
+    pub(crate) struct FakeBus {
+        pub nodes: HashMap<Node, FakeNode>,
+    }
+
+    impl FakeBus {
+        pub(crate) fn node(name: &str, path: &str) -> Node {
+            (name.into(), ObjectPath::from_str_unchecked(path).into())
+        }
+
+        pub(crate) fn sample_two_windows() -> (Self, Node, Node) {
+            let reg = registry();
+            let app1 = Self::node(":1.1", "/app1");
+            let app2 = Self::node(":1.2", "/app2");
+            let bg_win = Self::node(":1.1", "/app1/win");
+            let bg_btn = Self::node(":1.1", "/app1/win/btn");
+            let active_win = Self::node(":1.2", "/app2/win");
+            let active_btn = Self::node(":1.2", "/app2/win/btn");
+            let popup = Self::node(":1.2", "/app2/popup");
+            let popup_item = Self::node(":1.2", "/app2/popup/item");
+
+            let live = SHOWING | VISIBLE | ENABLED | SENSITIVE;
+            let mut nodes = HashMap::new();
+            nodes.insert(
+                reg.clone(),
+                FakeNode {
+                    parent: None,
+                    children: vec![app1.clone(), app2.clone()],
+                    role: "desktop frame".into(),
+                    name: String::new(),
+                    states: live,
+                    extents: (0, 0, 1920, 1080),
+                    interfaces: vec![],
+                    actions: vec![],
+                },
+            );
+            nodes.insert(
+                app1.clone(),
+                FakeNode {
+                    parent: Some(reg.clone()),
+                    children: vec![bg_win.clone()],
+                    role: "application".into(),
+                    name: "BackgroundApp".into(),
+                    states: live,
+                    extents: (0, 0, 0, 0),
+                    interfaces: vec![],
+                    actions: vec![],
+                },
+            );
+            nodes.insert(
+                bg_win.clone(),
+                FakeNode {
+                    parent: Some(app1.clone()),
+                    children: vec![bg_btn.clone()],
+                    role: "frame".into(),
+                    name: "Background Window".into(),
+                    states: SHOWING | VISIBLE,
+                    extents: (0, 0, 800, 600),
+                    interfaces: vec![],
+                    actions: vec![],
+                },
+            );
+            nodes.insert(
+                bg_btn.clone(),
+                FakeNode {
+                    parent: Some(bg_win.clone()),
+                    children: vec![],
+                    role: "push button".into(),
+                    name: "Behind".into(),
+                    states: live,
+                    extents: (100, 100, 80, 30),
+                    interfaces: vec![ACTION.into()],
+                    actions: vec!["click".into()],
+                },
+            );
+            nodes.insert(
+                app2.clone(),
+                FakeNode {
+                    parent: Some(reg),
+                    children: vec![active_win.clone(), popup.clone()],
+                    role: "application".into(),
+                    name: "ActiveApp".into(),
+                    states: live,
+                    extents: (0, 0, 0, 0),
+                    interfaces: vec![],
+                    actions: vec![],
+                },
+            );
+            nodes.insert(
+                active_win.clone(),
+                FakeNode {
+                    parent: Some(app2.clone()),
+                    children: vec![active_btn.clone()],
+                    role: "frame".into(),
+                    name: "Active Window".into(),
+                    states: SHOWING | VISIBLE | ACTIVE,
+                    extents: (0, 0, 800, 600),
+                    interfaces: vec![],
+                    actions: vec![],
+                },
+            );
+            nodes.insert(
+                active_btn.clone(),
+                FakeNode {
+                    parent: Some(active_win.clone()),
+                    children: vec![],
+                    role: "push button".into(),
+                    name: "Submit".into(),
+                    states: live,
+                    extents: (100, 100, 100, 40),
+                    interfaces: vec![ACTION.into()],
+                    actions: vec!["click".into()],
+                },
+            );
+            nodes.insert(
+                popup.clone(),
+                FakeNode {
+                    parent: Some(app2),
+                    children: vec![popup_item.clone()],
+                    role: "menu".into(),
+                    name: "Context".into(),
+                    states: SHOWING | VISIBLE,
+                    extents: (200, 200, 120, 60),
+                    interfaces: vec![],
+                    actions: vec![],
+                },
+            );
+            nodes.insert(
+                popup_item.clone(),
+                FakeNode {
+                    parent: Some(popup.clone()),
+                    children: vec![],
+                    role: "menu item".into(),
+                    name: "Copy".into(),
+                    states: live,
+                    extents: (210, 210, 100, 30),
+                    interfaces: vec![ACTION.into()],
+                    actions: vec!["click".into()],
+                },
+            );
+            (Self { nodes }, active_win, active_btn)
+        }
+
+        fn get(&self, n: &Node) -> Result<&FakeNode> {
+            self.nodes
+                .get(n)
+                .ok_or_else(|| zbus::Error::Failure("missing node".into()))
+        }
+
+        fn rect_contains((l, t, w, h): (i32, i32, i32, i32), x: i32, y: i32) -> bool {
+            w > 0 && h > 0 && x >= l && x < l + w && y >= t && y < t + h
+        }
+    }
+
+    impl Atspi for FakeBus {
+        fn children(&self, n: &Node) -> Result<Vec<Node>> {
+            Ok(self.get(n)?.children.clone())
+        }
+        fn child_count(&self, n: &Node) -> Result<i32> {
+            Ok(self.get(n)?.children.len() as i32)
+        }
+        fn parent(&self, n: &Node) -> Result<Node> {
+            self.get(n)?
+                .parent
+                .clone()
+                .ok_or_else(|| zbus::Error::Failure("no parent".into()))
+        }
+        fn role(&self, n: &Node) -> Result<String> {
+            Ok(self.get(n)?.role.clone())
+        }
+        fn name(&self, n: &Node) -> Result<String> {
+            Ok(self.get(n)?.name.clone())
+        }
+        fn description(&self, _n: &Node) -> Result<String> {
+            Ok(String::new())
+        }
+        fn states(&self, n: &Node) -> Result<u64> {
+            Ok(self.get(n)?.states)
+        }
+        fn interfaces(&self, n: &Node) -> Result<Vec<String>> {
+            Ok(self.get(n)?.interfaces.clone())
+        }
+        fn embeds(&self, _n: &Node) -> Result<Vec<Node>> {
+            Ok(Vec::new())
+        }
+        fn extents(&self, n: &Node) -> Result<(i32, i32, i32, i32)> {
+            Ok(self.get(n)?.extents)
+        }
+        fn contains(&self, n: &Node, x: i32, y: i32) -> Result<bool> {
+            Ok(Self::rect_contains(self.get(n)?.extents, x, y))
+        }
+        fn at_point(&self, n: &Node, x: i32, y: i32) -> Result<Node> {
+            for c in &self.get(n)?.children {
+                if self.contains(c, x, y)? {
+                    return Ok(c.clone());
+                }
+            }
+            Ok(Self::node("", "/org/a11y/atspi/null"))
+        }
+        fn actions(&self, n: &Node) -> Result<Vec<String>> {
+            Ok(self.get(n)?.actions.clone())
+        }
+        fn act(&self, _n: &Node, _index: i32) -> Result<bool> {
+            Ok(true)
+        }
+        fn text(&self, _n: &Node, _most: i32) -> Result<String> {
+            Ok(String::new())
+        }
+        fn value(&self, _n: &Node) -> Result<f64> {
+            Ok(0.0)
+        }
+        fn set_text(&self, _n: &Node, _text: &str) -> Result<bool> {
+            Ok(true)
+        }
+        fn set_value(&self, _n: &Node, _value: f64) -> Result<()> {
+            Ok(())
+        }
+        fn focus(&self, _n: &Node) -> Result<bool> {
+            Ok(true)
+        }
+        fn index(&self, _n: &Node) -> Result<i32> {
+            Ok(0)
+        }
+        fn select(&self, _holder: &Node, _index: i32) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn active_window_finds_active_showing_frame() {
+        let (bus, active_win, _) = FakeBus::sample_two_windows();
+        let found = active_window(&bus, Instant::now()).unwrap();
+        assert_eq!(found.map(|(_, w)| w), Some(active_win));
+    }
+
+    #[test]
+    fn window_of_with_empty_title_prefers_active_window() {
+        let (bus, active_win, _) = FakeBus::sample_two_windows();
+        let found = window_of(&bus, 120, 120, "", Instant::now()).unwrap();
+        assert_eq!(found.map(|(_, w)| w), Some(active_win));
+    }
+
+    #[test]
+    fn listed_without_x11_geometry_reads_active_window_and_popup() {
+        let (bus, _, _) = FakeBus::sample_two_windows();
+        let front = Mutex::new(None);
+        let until = Instant::now() + Duration::from_secs(2);
+        let (items, complete) = listed(&bus, None, (1920.0, 1080.0), &|_, _, _| true, until, &front).unwrap();
+        assert!(complete);
+        let labels: Vec<&str> = items.iter().map(|(_, c, _)| c.label.as_str()).collect();
+        assert!(labels.contains(&"Submit"));
+        assert!(labels.contains(&"Copy"));
+    }
+
+    #[test]
+    fn nearby_whole_without_title_reads_active_window_and_popup() {
+        let (bus, _, _) = FakeBus::sample_two_windows();
+        let ask = Near {
+            reach: 3000,
+            budget: Some(Duration::from_secs(1)),
+            screen: (1920, 1080),
+            whole: true,
+        };
+        let (items, partial) = nearby(&bus, -1, -1, "", &ask, Instant::now()).unwrap();
+        assert!(!partial);
+        let labels: Vec<&str> = items.iter().filter_map(|v| v["label"].as_str()).collect();
+        assert!(labels.contains(&"Submit"));
+        assert!(labels.contains(&"Copy"));
     }
 }

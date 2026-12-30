@@ -1,19 +1,15 @@
-//! Linux X11 adapter for Kalino's desktop protocol.
-mod screen;
-mod audio;
+//! Linux adapter for Kalino's desktop protocol.
 mod access;
-mod keymap;
-mod control;
 mod apps;
-mod ime;
-mod input;
-mod ring;
-mod marks;
-mod shell;
+mod audio;
+mod backend;
 mod desktop;
-use crate::control::Control;
+mod ime;
+mod shell;
+mod x11;
+
+use crate::backend::{Backend, Session};
 use crate::desktop::Linux;
-use crate::screen::Screen;
 use kalino_agent_core::app::App;
 use kalino_agent_core::http::Server;
 use kalino_agent_core::launch::{self, Started};
@@ -23,37 +19,33 @@ use std::io::{Read, Write};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
 
 /// The tray icon's side, in pixels, and its colour: Kalino's teal, which shows on a light bar and a dark one.
 const ICON: u32 = 32;
 const TEAL: [u8; 3] = [0x20, 0x9d, 0x93];
 
+fn open_backend() -> Arc<dyn Backend> {
+    match Session::detect() {
+        Session::Wayland => {
+            launch::fail("Kalino requires an X11 session; choose Xorg at login")
+        }
+        Session::X11 => {
+            Arc::new(x11::X11Backend::open().unwrap_or_else(|e| launch::fail(&e)))
+        }
+    }
+}
+
 fn main() {
-    let monitor = OnceLock::new();
     let made: OnceLock<Arc<Linux>> = OnceLock::new();
     launch::start(
         || {
-            if std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland") {
-                launch::fail("Kalino requires an X11 session; choose Xorg at login")
-            }
-            let screen = Screen::open().unwrap_or_else(|e| launch::fail(&format!("X11: {e}")));
-            let screen = Arc::new(screen);
-            let control = Control::open()
-                .unwrap_or_else(|e| launch::fail(&format!("XTEST and XI2 required: {e}")));
-            monitor.get_or_init(|| control.clone());
-            made.get_or_init(|| Arc::new(Linux {
-                marks: marks::Marks::new(screen.clone()),
-                screen,
-                control,
-                access: Default::default(),
-                app: OnceLock::new(),
-            })).clone()
+            let backend = open_backend();
+            made.get_or_init(|| Arc::new(Linux::new(backend))).clone()
         },
         |s| eprintln!("{s}"),
         |agent, started, server| {
-            monitor.get().unwrap().clone().watch(agent.clone());
             if let Some(linux) = made.get() {
+                linux.backend.watch(agent.clone());
                 with_a_window(&agent, &started, &server, linux.clone());
             }
             server.serve_forever();
@@ -83,11 +75,11 @@ fn with_a_window(agent: &Arc<Agent>, started: &Started, server: &Server, linux: 
         return without(started, &format!("The window's page is not at {path} (KALINO_UI names its folder): no window"));
     }
     let script = bridge::host(lang::code(), &lang::texts(lang::code()));
-    let (screen, control) = (linux.screen.clone(), linux.control.clone());
+    let backend = linux.backend.clone();
     let app = App::new(agent.clone(), move |command| {
         shell.act(command);
         if command.contains_key("show") {
-            watch_when_shown(screen.clone(), control.clone());
+            backend.watch_own_window();
         }
     }, "", || std::process::exit(0));
     let _ = linux.app.set(app.clone());
@@ -150,21 +142,6 @@ fn without(started: &Started, why: &str) {
     if started.app {
         std::process::exit(2);
     }
-}
-
-/// Once the window shows on the screen, the user's pointer over it takes nothing over (Control::watch_window).
-fn watch_when_shown(screen: Arc<Screen>, control: Arc<Control>) {
-    std::thread::spawn(move || {
-        let end = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < end {
-            let largest = screen.own().into_iter().max_by_key(|(_, r)| u32::from(r.width) * u32::from(r.height));
-            if let Some((id, _)) = largest {         // the window itself, not a tooltip of its
-                let _ = control.watch_window(id);
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    });
 }
 
 /// The tray's icon: Kalino's mark in teal, ICON pixels square, as RGBA.

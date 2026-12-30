@@ -1,8 +1,8 @@
 //! What the agent marks on the screen: where it clicked (Ring), drawn on a thread of its own over a connection of its
 //! own. That thread also has the server keep every window's picture apart (the screen's windows redirected), which
 //! lets a picture of the screen be taken behind the agent's own windows (Screen::grab).
-use crate::ring::Ring;
-use crate::screen::Screen;
+use super::ring::Ring;
+use super::screen::Screen;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::Arc;
 use std::time::Duration;
