@@ -11,14 +11,15 @@
 use super::token;
 use kalino_agent_core::wire::{unable, Error};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use zbus::blocking::{Connection, Proxy};
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue, Value};
 
-const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
-const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+pub(crate) const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
+pub(crate) const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const REMOTE_DESKTOP_IFACE: &str = "org.freedesktop.portal.RemoteDesktop";
 const SCREEN_CAST_IFACE: &str = "org.freedesktop.portal.ScreenCast";
 const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
@@ -43,7 +44,7 @@ pub const AXIS_HORIZONTAL: u32 = 1;
 
 static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn next_token(prefix: &str) -> String {
+pub(crate) fn next_token(prefix: &str) -> String {
     let n = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("kalino_{prefix}_{}_{n}", std::process::id())
 }
@@ -194,7 +195,7 @@ fn is_unknown_method(e: &zbus::Error) -> bool {
 }
 
 /// Call a Portal request method, subscribing to `Request::Response` before sending the call to avoid races.
-fn portal_request<F>(
+pub(crate) fn portal_request<F>(
     conn: &Connection,
     handle_token: &str,
     invoke: F,
@@ -245,11 +246,40 @@ where
     }
 }
 
+/// Clear the persisted `restore_token` if a portal step (`SelectDevices` or `Start`) failed
+/// while attempting to reuse a saved token.
+pub(crate) fn clear_stale_token_on_failure<T>(
+    result: Result<T, PortalError>,
+    used_saved_token: bool,
+    token_path: Option<&Path>,
+) -> Result<T, PortalError> {
+    if result.is_err() && used_saved_token {
+        let res = match token_path {
+            Some(path) => token::clear_at(path),
+            None => token::clear(),
+        };
+        if let Err(e) = res {
+            eprintln!("kalino-agent: failed to clear stale Wayland restore_token: {e}");
+        }
+    }
+    result
+}
+
 /// Start a combined `RemoteDesktop` + `ScreenCast` Portal session on the session D-Bus.
 ///
 /// Calls `on_session_closed` from a background watcher thread if the compositor/user closes
 /// or revokes the Portal session (e.g. via GNOME's top bar sharing indicator).
+#[allow(dead_code)]
 pub fn open_session(
+    on_session_closed: Arc<dyn Fn() + Send + Sync>,
+) -> Result<(PortalSession, Arc<AtomicBool>), PortalError> {
+    open_session_with_token_path(None, on_session_closed)
+}
+
+/// Start a combined `RemoteDesktop` + `ScreenCast` Portal session, using `token_path` when
+/// overridden (tests) or the default `token::load`/`save`/`clear` path in production.
+pub fn open_session_with_token_path(
+    token_path: Option<&Path>,
     on_session_closed: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<(PortalSession, Arc<AtomicBool>), PortalError> {
     let conn = Connection::session()
@@ -290,12 +320,26 @@ pub fn open_session(
 
     // Subscribe to org.freedesktop.portal.Session::Closed immediately so revocations are never missed.
     let closed_flag = Arc::new(AtomicBool::new(false));
-    spawn_closed_watcher(conn.clone(), session_handle.clone(), closed_flag.clone(), on_session_closed)?;
+    if let Err(e) =
+        spawn_closed_watcher(conn.clone(), session_handle.clone(), closed_flag.clone(), on_session_closed)
+    {
+        close_session(&conn, &session_handle);
+        return Err(e);
+    }
+
+    let abort_session = || {
+        closed_flag.store(true, Ordering::SeqCst);
+        close_session(&conn, &session_handle);
+    };
 
     // 2. RemoteDesktop.SelectDevices (persist_mode = 2 + restore_token when available)
-    let saved_token = token::load();
+    let saved_token = match token_path {
+        Some(path) => token::load_from(path),
+        None => token::load(),
+    };
+    let used_saved_token = saved_token.is_some();
     let devices_token = next_token("devices");
-    portal_request(&conn, &devices_token, || {
+    let select_devices = portal_request(&conn, &devices_token, || {
         let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
         opts.insert("handle_token", Value::from(devices_token.as_str()));
         opts.insert("types", Value::U32(DEVICE_KEYBOARD | DEVICE_POINTER));
@@ -304,35 +348,53 @@ pub fn open_session(
             opts.insert("restore_token", Value::from(rt.as_str()));
         }
         rd_proxy.call("SelectDevices", &(&session_handle, opts))
-    })?;
+    });
+    if let Err(e) = clear_stale_token_on_failure(select_devices, used_saved_token, token_path) {
+        abort_session();
+        return Err(e);
+    }
 
     // 3. ScreenCast.SelectSources (monitor, single source, cursor_mode = Hidden)
     // Note: in a combined RemoteDesktop+ScreenCast session, persist_mode/restore_token belong
     // on RemoteDesktop.SelectDevices; passing them here causes xdg-desktop-portal to reject with InvalidArgs.
     let sources_token = next_token("sources");
-    portal_request(&conn, &sources_token, || {
+    if let Err(e) = portal_request(&conn, &sources_token, || {
         let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
         opts.insert("handle_token", Value::from(sources_token.as_str()));
         opts.insert("types", Value::U32(SOURCE_MONITOR));
         opts.insert("multiple", Value::Bool(false));
         opts.insert("cursor_mode", Value::U32(CURSOR_MODE_HIDDEN));
         sc_proxy.call("SelectSources", &(&session_handle, opts))
-    })?;
+    }) {
+        abort_session();
+        return Err(e);
+    }
 
     // 4. RemoteDesktop.Start (may show GNOME permission dialog if restore_token absent/expired)
     let start_token = next_token("start");
-    let start_results = portal_request(&conn, &start_token, || {
+    let start_res = portal_request(&conn, &start_token, || {
         let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
         opts.insert("handle_token", Value::from(start_token.as_str()));
         rd_proxy.call("Start", &(&session_handle, "", opts))
-    })?;
+    });
+    let start_results = match clear_stale_token_on_failure(start_res, used_saved_token, token_path) {
+        Ok(res) => res,
+        Err(e) => {
+            abort_session();
+            return Err(e);
+        }
+    };
 
     // Persist any returned restore_token under ~/.kalino/ with 0600 permissions.
     if let Some(new_token) = start_results
         .get("restore_token")
         .and_then(|v| v.downcast_ref::<String>().ok())
     {
-        if let Err(e) = token::save(&new_token) {
+        let save_res = match token_path {
+            Some(path) => token::save_to(path, &new_token),
+            None => token::save(&new_token),
+        };
+        if let Err(e) = save_res {
             eprintln!("kalino-agent: failed to save Wayland restore_token: {e}");
         }
     }
@@ -343,13 +405,26 @@ pub fn open_session(
         .unwrap_or(0);
     let has_input = (devices & (DEVICE_KEYBOARD | DEVICE_POINTER)) != 0;
 
-    let (stream_node_id, logical_size) = extract_first_stream(&start_results)?;
+    let (stream_node_id, logical_size) = match extract_first_stream(&start_results) {
+        Ok(stream) => stream,
+        Err(e) => {
+            abort_session();
+            return Err(e);
+        }
+    };
 
     // 5. ScreenCast.OpenPipeWireRemote
     let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
-    let pipewire_fd: OwnedFd = sc_proxy
+    let pipewire_fd: OwnedFd = match sc_proxy
         .call("OpenPipeWireRemote", &(&session_handle, empty_opts))
-        .map_err(|e| PortalError::Failed(format!("OpenPipeWireRemote: {e}")))?;
+        .map_err(|e| PortalError::Failed(format!("OpenPipeWireRemote: {e}")))
+    {
+        Ok(fd) => fd,
+        Err(e) => {
+            abort_session();
+            return Err(e);
+        }
+    };
 
     Ok((
         PortalSession {
@@ -424,5 +499,62 @@ fn spawn_closed_watcher(
 pub fn close_session(conn: &Connection, session_handle: &OwnedObjectPath) {
     if let Ok(proxy) = Proxy::new(conn, PORTAL_BUS, session_handle.as_str(), SESSION_IFACE) {
         let _ = proxy.call_method("Close", &());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_token_path(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir()
+            .join(format!("kalino-portal-test-{tag}-{}-{nanos}", std::process::id()))
+            .join(token::RESTORE_TOKEN_FILE)
+    }
+
+    #[test]
+    fn clear_stale_token_on_failure_removes_token_when_used_and_preserves_on_success() {
+        let path = unique_token_path("stale");
+        token::save_to(&path, "stale-token-1").unwrap();
+
+        // Success preserves the token.
+        let ok: Result<(), PortalError> = clear_stale_token_on_failure(Ok(()), true, Some(&path));
+        assert!(ok.is_ok());
+        assert_eq!(token::load_from(&path).as_deref(), Some("stale-token-1"));
+
+        // Failure when a saved token was NOT used preserves any existing file.
+        let err_unused: Result<(), PortalError> = clear_stale_token_on_failure(
+            Err(PortalError::Failed("boom".into())),
+            false,
+            Some(&path),
+        );
+        assert!(err_unused.is_err());
+        assert_eq!(token::load_from(&path).as_deref(), Some("stale-token-1"));
+
+        // Failure while using the saved token clears the file.
+        let err_used: Result<(), PortalError> = clear_stale_token_on_failure(
+            Err(PortalError::Failed("InvalidArgs: stale restore_token".into())),
+            true,
+            Some(&path),
+        );
+        assert!(err_used.is_err());
+        assert_eq!(token::load_from(&path), None);
+
+        // Cancelled while using a saved token also clears the file so the next attempt starts fresh.
+        token::save_to(&path, "stale-token-2").unwrap();
+        let cancelled: Result<(), PortalError> =
+            clear_stale_token_on_failure(Err(PortalError::Cancelled), true, Some(&path));
+        assert!(matches!(cancelled, Err(PortalError::Cancelled)));
+        assert_eq!(token::load_from(&path), None);
+
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
