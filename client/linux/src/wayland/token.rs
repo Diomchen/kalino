@@ -69,8 +69,12 @@ pub fn save_to(path: &Path, token: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Remove the saved restore token file at the default path if it exists.
+pub fn clear() -> io::Result<()> {
+    clear_at(&default_path())
+}
+
 /// Remove a saved restore token file if it exists.
-#[allow(dead_code)]
 pub fn clear_at(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
