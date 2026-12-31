@@ -13,12 +13,14 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Graphene from 'gi://Graphene';
 import Meta from 'gi://Meta';
+import Shell from 'gi://Shell';
 import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const BUS_NAME = 'org.heykalino.Shell';
 const OBJECT_PATH = '/org/heykalino/Shell';
+const STOP_SHORTCUT_KEY = 'stop-shortcut';
 
 const RING_SIZE = 36;
 const RING_DURATION_MS = 300;
@@ -45,6 +47,7 @@ const DBUS_IFACE_XML = `
       <arg type="i" direction="in" name="y"/>
       <arg type="b" direction="out" name="ok"/>
     </method>
+    <signal name="StopRequested"/>
   </interface>
 </node>
 `;
@@ -184,9 +187,11 @@ export default class KalinoShellExtension extends Extension {
             null,
             null,
         );
+        this._registerStopShortcut();
     }
 
     disable() {
+        this._unregisterStopShortcut();
         this._clearClickRings();
 
         if (this._dbusObj) {
@@ -200,6 +205,49 @@ export default class KalinoShellExtension extends Extension {
         }
 
         this._service = null;
+    }
+
+    _registerStopShortcut() {
+        this._keybindingRegistered = false;
+        this._settings = null;
+
+        try {
+            this._settings = this.getSettings();
+            Main.wm.addKeybinding(
+                STOP_SHORTCUT_KEY,
+                this._settings,
+                Meta.KeyBindingFlags.NONE,
+                Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW,
+                () => this._onStopShortcut(),
+            );
+            this._keybindingRegistered = true;
+        } catch (err) {
+            console.warn(
+                `Kalino: failed to register '${STOP_SHORTCUT_KEY}' keybinding ` +
+                `(compile schemas with 'glib-compile-schemas schemas/' to enable): ${err.message}`,
+            );
+            this._settings = null;
+            this._keybindingRegistered = false;
+        }
+    }
+
+    _unregisterStopShortcut() {
+        if (this._keybindingRegistered) {
+            Main.wm.removeKeybinding(STOP_SHORTCUT_KEY);
+            this._keybindingRegistered = false;
+        }
+        this._settings = null;
+    }
+
+    _onStopShortcut() {
+        if (!this._dbusObj)
+            return;
+
+        try {
+            this._dbusObj.emit_signal('StopRequested', null);
+        } catch (err) {
+            console.warn(`Kalino: failed to emit StopRequested signal: ${err.message}`);
+        }
     }
 
     showClickRing(x, y) {

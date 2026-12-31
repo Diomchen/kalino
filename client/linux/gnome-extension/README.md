@@ -8,10 +8,17 @@ Kalino works out of the box on GNOME Wayland without this extension using XDG De
 - Window focus / activation by app class, title, or window ID
 - Optional always-on-top toggle (`SetAbove`)
 - Lightweight, non-reactive click-ring visual feedback at click coordinates
+- Global stop/takeover shortcut (`<Super>Escape` by default), enabling reliable takeover on GNOME 45–47 without requiring GNOME 48's `GlobalShortcuts` Portal
 
 The extension is strictly local to GNOME Shell: it makes no network calls, spawns no subprocesses, and executes no `eval`.
 
 ## Install
+
+Compile the GSettings schema (required for the `<Super>Escape` global stop shortcut; `schemas/gschemas.compiled` is a build artifact and is intentionally not committed to git):
+
+```sh
+glib-compile-schemas client/linux/gnome-extension/kalino@heykalino.org/schemas/
+```
 
 Link (recommended for development) or copy `kalino@heykalino.org` into your user GNOME Shell extensions directory:
 
@@ -21,13 +28,16 @@ ln -s "$(pwd)/client/linux/gnome-extension/kalino@heykalino.org" \
   ~/.local/share/gnome-shell/extensions/kalino@heykalino.org
 ```
 
-Or copy it:
+Or copy it (compile schemas inside the installed directory if you didn't compile them beforehand):
 
 ```sh
 mkdir -p ~/.local/share/gnome-shell/extensions
 cp -r client/linux/gnome-extension/kalino@heykalino.org \
   ~/.local/share/gnome-shell/extensions/kalino@heykalino.org
+glib-compile-schemas ~/.local/share/gnome-shell/extensions/kalino@heykalino.org/schemas/
 ```
+
+If `schemas/gschemas.compiled` is missing, the extension still loads cleanly and logs a warning while keeping window geometry, focus, and click-ring support active.
 
 ## Enable
 
@@ -64,6 +74,21 @@ gdbus call --session \
 ```
 
 To keep window geometry/focus enabled while disabling the click-ring overlay in `kalino-agent`, set `KALINO_CLICK_RING=0` in the agent's environment.
+
+Monitor the global stop shortcut signal (`StopRequested`), then press `<Super>Escape`:
+
+```sh
+gdbus monitor --session \
+  --dest org.heykalino.Shell \
+  --object-path /org/heykalino/Shell
+```
+
+Customize the global stop shortcut (or disable it with `[]`):
+
+```sh
+gsettings --schemadir ~/.local/share/gnome-shell/extensions/kalino@heykalino.org/schemas \
+  set org.gnome.shell.extensions.kalino stop-shortcut "['<Super>Escape']"
+```
 
 ## Disable / Uninstall
 
