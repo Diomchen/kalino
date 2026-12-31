@@ -87,6 +87,10 @@ pub trait Backend: Send + Sync {
     /// Start background input takeover / signal monitoring for the agent.
     fn watch(&self, _agent: Arc<Agent>) {}
 
+    /// Notify the backend when an agent run becomes active (acting/choosing) or returns to idle.
+    /// No-op on backends that do not dynamically toggle global single-key Esc capture.
+    fn set_active(&self, _active: bool) {}
+
     /// Track the agent's own floating window once shown so pointer activity over it does not
     /// trigger user takeover. No-op on backends without global window tracking.
     fn watch_own_window(&self) {}

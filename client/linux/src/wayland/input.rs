@@ -24,6 +24,27 @@ pub const BTN_MIDDLE: i32 = 0x112;
 /// Number of interpolation steps for `drag` gestures (matching X11).
 const DRAG_STEPS: usize = 24;
 
+/// Return `true` when executing `action` will inject an `Escape` keysym via `RemoteDesktop`.
+/// Used by `WaylandBackend::perform` to temporarily suspend GNOME Shell's dynamic bare-`Esc`
+/// capture so self-injected `Escape` reaches the target app and never falsely triggers stop.
+pub fn action_injects_escape(action: &Action) -> bool {
+    let text = |k: &str| action.string(k).unwrap_or_default();
+    match action.kind.as_str() {
+        "key_down" | "key_up" => symbol(&text("key")).ok() == Some(xkeysym::key::Escape),
+        "keys" => {
+            let (_, names) = keys::combo(&text("combo"));
+            names
+                .iter()
+                .any(|n| symbol(n).ok() == Some(xkeysym::key::Escape))
+        }
+        "type" => keys::typing(&text("text")).into_iter().any(|part| match part {
+            Typed::Key(k) => symbol(k).ok() == Some(xkeysym::key::Escape),
+            Typed::Text(_) => false,
+        }),
+        _ => false,
+    }
+}
+
 /// Map a Kalino button name to its Linux evdev button code.
 pub fn button_code(name: &str) -> Result<i32, Error> {
     match name {
@@ -773,5 +794,18 @@ mod tests {
                 Event::Keysym(ctrl, false),
             ]
         );
+    }
+
+    #[test]
+    fn detects_actions_that_inject_escape() {
+        assert!(action_injects_escape(&action("keys", json!({"combo": "esc"}))));
+        assert!(action_injects_escape(&action("keys", json!({"combo": "escape"}))));
+        assert!(action_injects_escape(&action("keys", json!({"combo": "ctrl+esc"}))));
+        assert!(action_injects_escape(&action("key_down", json!({"key": "esc"}))));
+        assert!(action_injects_escape(&action("key_up", json!({"key": "Escape"}))));
+        assert!(!action_injects_escape(&action("keys", json!({"combo": "ctrl+c"}))));
+        assert!(!action_injects_escape(&action("key_down", json!({"key": "return"}))));
+        assert!(!action_injects_escape(&action("type", json!({"text": "escape"}))));
+        assert!(!action_injects_escape(&action("click", json!({"x": 10, "y": 20}))));
     }
 }

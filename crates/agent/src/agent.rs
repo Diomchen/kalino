@@ -43,7 +43,7 @@ use crate::controls::{budget_of, BUDGET, ELEMENTS_PARTIAL};
 use crate::desktop::Desktop;
 use crate::duplex;
 use crate::frame::{changed_tiles, rgb_sum, strip, tile_grid, written, Frame, Region};
-use crate::hand::{obj, Ear, Hand, MenuState};
+use crate::hand::{obj, CoreState, Ear, Hand, MenuState};
 use crate::http::{Request, Response, Writer};
 use crate::inbox::Inbox;
 use crate::lang;
@@ -55,7 +55,7 @@ use crate::route;
 use crate::sign_in::SignInCatch;
 use crate::wire::{self, bad, base64, millis, monotonic, Error, Json, PICTURES, SQUARES, STALE};
 use serde_json::{json, Value};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Condvar, Mutex};
 use std::time::Duration;
 
 pub const VERSION: &str = "0.1";
@@ -146,6 +146,7 @@ pub struct Agent {
     /// Called when what the tray icon shows may have changed (menu_state()), on the changer's thread.
     pub on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     shown: Mutex<(String, String, i64)>,  // the core's last status line (/show), its state id, the open /mic streams
+    active: AtomicBool,                   // whether a run is currently active (Acting / Choose) for dynamic Esc capture
     eyes: Arc<Eyes>,                      // how the waits after an action see the screen
     work: Mutex<Work>,                    // one action or reading at a time, in the order they come
     state: Mutex<State>,
@@ -169,6 +170,7 @@ impl Agent {
             catcher: SignInCatch::new(),
             on_change: Mutex::new(None),
             shown: Mutex::new((String::new(), String::new(), 0)),
+            active: AtomicBool::new(false),
             work: Mutex::new(Work { sent: None, next_picture: start.rem_euclid(1 << 30) + 1 }),
             state: Mutex::new(State::default()),
         });
@@ -194,19 +196,28 @@ impl Agent {
         MenuState::new(self.ear.listening(), self.ear.always(), streams > 0, &line, &state)
     }
 
+    /// Update whether an agent run is active and notify the desktop on transitions.
+    pub fn set_active(&self, active: bool) {
+        if self.active.swap(active, Ordering::SeqCst) != active {
+            self.desktop.set_active(active);
+        }
+    }
+
     /// The core's status line from an overlay message, when it carries one (a subtitle or a conversation line does
     /// not).
     fn remember(&self, what: &Json) {
-        if !(what.contains_key("status") || what.contains_key("label") || what.is_empty()) {
+        if !(what.contains_key("status") || what.contains_key("label") || what.contains_key("state") || what.is_empty()) {
             return;
         }
         let line: Vec<&str> = ["status", "label"].iter().filter_map(|k| what.get(*k).and_then(Value::as_str))
             .filter(|s| !s.is_empty()).collect();
         let state = what.get("state").and_then(Value::as_str).unwrap_or("").to_string();
+        let acting = CoreState::acts(&state);
         {
             let mut shown = self.shown.lock().unwrap();
             (shown.0, shown.1) = (lang::joined(&line), state);
         }
+        self.set_active(acting);
         self.changed();
     }
 
@@ -588,6 +599,9 @@ impl Agent {
             return bad(r#"a wait is {"watch": seconds}"#);
         }
         if let Some(Value::Object(show)) = req.get("show") {   // the overlay goes up as the action starts, in one call
+            if let Some(state) = show.get("state").and_then(Value::as_str) {
+                self.set_active(CoreState::acts(state));
+            }
             self.desktop.show(show);
         }
         let mut work = self.work.lock().unwrap();
@@ -669,6 +683,12 @@ impl Agent {
     fn rested(&self) -> Json {
         let r = self.state.lock().unwrap().resting.clone();
         r.and_then(|r| r.wait(10.0)).unwrap_or_else(|| obj(json!({"moved": false, "waited": 0.0, "changed": false})))
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        self.set_active(false);
     }
 }
 

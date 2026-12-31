@@ -213,6 +213,7 @@ pub trait ShellExtClient: Send + Sync {
     fn focus_window(&self, id: u32) -> Result<bool, String>;
     fn set_above(&self, id: u32, above: bool) -> Result<bool, String>;
     fn show_click_ring(&self, x: i32, y: i32) -> Result<bool, String>;
+    fn set_active(&self, active: bool) -> Result<bool, String>;
 }
 
 /// Live session D-Bus implementation using a lazily-opened `zbus::blocking::Connection`.
@@ -316,6 +317,20 @@ impl ShellExtClient for DbusShellExtClient {
             .call("ShowClickRing", &(x, y))
             .map_err(|e| e.to_string())
     }
+
+    fn set_active(&self, active: bool) -> Result<bool, String> {
+        let conn = self.connection()?;
+        let proxy = self.shell_proxy(&conn)?;
+        match proxy.call("SetActive", &(active,)) {
+            Ok(ok) => Ok(ok),
+            Err(e) => {
+                if matches!(e, zbus::Error::InputOutput(_)) {
+                    self.reset_connection();
+                }
+                Err(e.to_string())
+            }
+        }
+    }
 }
 
 /// No-op client that always reports the companion extension as absent (used by detached tests).
@@ -337,6 +352,9 @@ impl ShellExtClient for UnavailableClient {
         Err("companion extension unavailable".to_string())
     }
     fn show_click_ring(&self, _x: i32, _y: i32) -> Result<bool, String> {
+        Err("companion extension unavailable".to_string())
+    }
+    fn set_active(&self, _active: bool) -> Result<bool, String> {
         Err("companion extension unavailable".to_string())
     }
 }
@@ -514,6 +532,32 @@ impl ShellExtBridge {
             }
         }
     }
+
+    /// Best-effort signal to the GNOME Shell companion extension that an agent run is active
+    /// (`true`, enabling dynamic single-key `Esc` capture) or idle (`false`, releasing it).
+    ///
+    /// If an older version of the companion extension is installed without `SetActive`
+    /// (`UnknownMethod`), returns `false` without invalidating the bridge's availability cache
+    /// so window geometry, focus, and click-ring support continue working uninterrupted.
+    pub fn set_active(&self, active: bool) -> bool {
+        if !self.is_available() {
+            return false;
+        }
+        match self.client.set_active(active) {
+            Ok(ok) => ok,
+            Err(e) => {
+                if !is_unknown_method_error(&e) {
+                    self.mark_unavailable();
+                }
+                false
+            }
+        }
+    }
+}
+
+fn is_unknown_method_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("unknownmethod") || lower.contains("no such method")
 }
 
 impl Default for ShellExtBridge {
@@ -648,11 +692,13 @@ mod tests {
         fail_list: AtomicBool,
         fail_focus: AtomicBool,
         fail_ring: AtomicBool,
+        fail_set_active: Mutex<Option<String>>,
         windows_json: Mutex<String>,
         owner_probes: AtomicUsize,
         focused_ids: Mutex<Vec<u32>>,
         above_calls: Mutex<Vec<(u32, bool)>>,
         ring_calls: Mutex<Vec<(i32, i32)>>,
+        active_calls: Mutex<Vec<bool>>,
     }
 
     impl MockShellExtClient {
@@ -662,11 +708,13 @@ mod tests {
                 fail_list: AtomicBool::new(false),
                 fail_focus: AtomicBool::new(false),
                 fail_ring: AtomicBool::new(false),
+                fail_set_active: Mutex::new(None),
                 windows_json: Mutex::new(windows_json.to_string()),
                 owner_probes: AtomicUsize::new(0),
                 focused_ids: Mutex::new(Vec::new()),
                 above_calls: Mutex::new(Vec::new()),
                 ring_calls: Mutex::new(Vec::new()),
+                active_calls: Mutex::new(Vec::new()),
             }
         }
 
@@ -708,6 +756,14 @@ mod tests {
                 return Err("org.freedesktop.DBus.Error.NoReply".to_string());
             }
             self.ring_calls.lock().unwrap().push((x, y));
+            Ok(true)
+        }
+
+        fn set_active(&self, active: bool) -> Result<bool, String> {
+            if let Some(err) = self.fail_set_active.lock().unwrap().clone() {
+                return Err(err);
+            }
+            self.active_calls.lock().unwrap().push(active);
             Ok(true)
         }
     }
@@ -1013,5 +1069,71 @@ mod tests {
             .expect("emit third StopRequested");
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn set_active_forwards_and_preserves_bridge_on_unknown_method() {
+        let client = Arc::new(MockShellExtClient::available("[]"));
+        let bridge = ShellExtBridge::with_client(
+            client.clone(),
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            true,
+        );
+
+        assert!(bridge.set_active(true));
+        assert!(bridge.set_active(false));
+        assert_eq!(*client.active_calls.lock().unwrap(), vec![true, false]);
+
+        // Older extension without SetActive returns UnknownMethod: bridge stays available.
+        *client.fail_set_active.lock().unwrap() =
+            Some("org.freedesktop.DBus.Error.UnknownMethod: No such method 'SetActive'".into());
+        assert!(!bridge.set_active(true));
+        assert!(bridge.is_available());
+
+        // Real transport/service error invalidates availability cache.
+        *client.fail_set_active.lock().unwrap() =
+            Some("org.freedesktop.DBus.Error.ServiceUnknown".into());
+        assert!(!bridge.set_active(true));
+        assert!(!bridge.is_available());
+    }
+
+    #[test]
+    fn dbus_set_active_roundtrip_when_session_bus_present() {
+        let Ok(probe_conn) = Connection::session() else {
+            return;
+        };
+        drop(probe_conn);
+
+        struct MockShellDbus {
+            calls: Arc<Mutex<Vec<bool>>>,
+        }
+
+        #[zbus::interface(name = "org.heykalino.Shell")]
+        impl MockShellDbus {
+            fn set_active(&self, active: bool) -> bool {
+                self.calls.lock().unwrap().push(active);
+                true
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let svc = MockShellDbus {
+            calls: calls.clone(),
+        };
+        let _server = Builder::session()
+            .expect("server builder")
+            .name(SHELL_EXT_BUS)
+            .expect("request bus name")
+            .serve_at(SHELL_EXT_PATH, svc)
+            .expect("serve at path")
+            .build()
+            .expect("start mock org.heykalino.Shell");
+
+        let bridge = ShellExtBridge::new();
+        assert!(bridge.is_available());
+        assert!(bridge.set_active(true));
+        assert!(bridge.set_active(false));
+        assert_eq!(*calls.lock().unwrap(), vec![true, false]);
     }
 }

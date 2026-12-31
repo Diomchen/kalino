@@ -47,6 +47,213 @@ pub(crate) const FAILED_BACKOFF_INITIAL: Duration = Duration::from_secs(2);
 /// Upper bound on exponential backoff after repeated authorization failures.
 pub(crate) const FAILED_BACKOFF_MAX: Duration = Duration::from_secs(60);
 
+/// Grace window after a single `Esc` press so a second `Esc` within `Hand::TWICE` (0.5 s)
+/// is still captured even if the core transitions out of `Acting` immediately on the first `Esc`.
+pub(crate) const DOUBLE_ESC_GRACE: Duration = Duration::from_millis(550);
+
+/// Brief settle delay after a self-injected `Escape` keystroke so Mutter processes the
+/// virtual key event before dynamic bare-`Esc` capture is re-enabled.
+const SELF_ESC_SETTLE: Duration = Duration::from_millis(30);
+
+struct EscCaptureState {
+    run_active: bool,
+    ext_active: bool,
+    self_esc_depth: usize,
+    pending_esc_at: Option<Instant>,
+    release_epoch: u64,
+}
+
+/// Coordinates dynamic single-key `Esc` capture with `org.heykalino.Shell::SetActive`,
+/// preserving double-`Esc` within `Hand::TWICE`, guarding self-injected `Escape` actions,
+/// and guaranteeing immediate release on idle or `Drop`.
+struct EscCapture {
+    state: Mutex<EscCaptureState>,
+    shell_ext: Arc<ShellExtBridge>,
+    release_grace: Duration,
+    self_esc_settle: Duration,
+}
+
+impl EscCapture {
+    fn new(
+        shell_ext: Arc<ShellExtBridge>,
+        release_grace: Duration,
+        self_esc_settle: Duration,
+    ) -> Self {
+        Self {
+            state: Mutex::new(EscCaptureState {
+                run_active: false,
+                ext_active: false,
+                self_esc_depth: 0,
+                pending_esc_at: None,
+                release_epoch: 0,
+            }),
+            shell_ext,
+            release_grace,
+            self_esc_settle,
+        }
+    }
+
+    fn set_run_active(self: &Arc<Self>, active: bool) {
+        if active {
+            let should_enable = {
+                let mut s = self.state.lock().unwrap();
+                s.run_active = true;
+                s.release_epoch = s.release_epoch.wrapping_add(1);
+                if !s.ext_active && s.self_esc_depth == 0 {
+                    s.ext_active = true;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_enable {
+                let _ = self.shell_ext.set_active(true);
+            }
+            return;
+        }
+
+        enum Action {
+            None,
+            ReleaseNow,
+            Defer(u64, Duration),
+        }
+
+        let action = {
+            let mut s = self.state.lock().unwrap();
+            s.run_active = false;
+            s.release_epoch = s.release_epoch.wrapping_add(1);
+            if !s.ext_active {
+                s.pending_esc_at = None;
+                Action::None
+            } else if let Some(delay) = s
+                .pending_esc_at
+                .and_then(|t| self.release_grace.checked_sub(t.elapsed()))
+                .filter(|d| !d.is_zero())
+            {
+                Action::Defer(s.release_epoch, delay)
+            } else {
+                s.ext_active = false;
+                s.pending_esc_at = None;
+                Action::ReleaseNow
+            }
+        };
+
+        match action {
+            Action::None => {}
+            Action::ReleaseNow => {
+                let _ = self.shell_ext.set_active(false);
+            }
+            Action::Defer(epoch, delay) => {
+                let me = self.clone();
+                let _ = std::thread::Builder::new()
+                    .name("kalino-esc-release".into())
+                    .spawn(move || {
+                        std::thread::sleep(delay);
+                        let should_release = {
+                            let mut s = me.state.lock().unwrap();
+                            if s.release_epoch == epoch && !s.run_active && s.ext_active {
+                                s.ext_active = false;
+                                s.pending_esc_at = None;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if should_release {
+                            let _ = me.shell_ext.set_active(false);
+                        }
+                    });
+            }
+        }
+    }
+
+    fn on_esc_pressed(&self) {
+        let now = Instant::now();
+        let should_release = {
+            let mut s = self.state.lock().unwrap();
+            let completes_pair = s
+                .pending_esc_at
+                .is_some_and(|t| now.saturating_duration_since(t) < self.release_grace);
+            if completes_pair {
+                s.pending_esc_at = None;
+                s.release_epoch = s.release_epoch.wrapping_add(1);
+                if !s.run_active && s.ext_active {
+                    s.ext_active = false;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                s.pending_esc_at = Some(now);
+                false
+            }
+        };
+        if should_release {
+            let _ = self.shell_ext.set_active(false);
+        }
+    }
+
+    fn suspend_for_self_escape(self: &Arc<Self>) -> Option<SelfEscapeGuard> {
+        let should_disable = {
+            let mut s = self.state.lock().unwrap();
+            if !s.ext_active && s.self_esc_depth == 0 {
+                return None;
+            }
+            s.self_esc_depth += 1;
+            if s.self_esc_depth == 1 && s.ext_active {
+                s.ext_active = false;
+                true
+            } else {
+                false
+            }
+        };
+        if should_disable {
+            let _ = self.shell_ext.set_active(false);
+        }
+        Some(SelfEscapeGuard {
+            capture: self.clone(),
+        })
+    }
+
+    fn release_immediate(&self) {
+        let was_active = {
+            let mut s = self.state.lock().unwrap();
+            s.run_active = false;
+            s.pending_esc_at = None;
+            s.release_epoch = s.release_epoch.wrapping_add(1);
+            std::mem::replace(&mut s.ext_active, false)
+        };
+        if was_active {
+            let _ = self.shell_ext.set_active(false);
+        }
+    }
+}
+
+struct SelfEscapeGuard {
+    capture: Arc<EscCapture>,
+}
+
+impl Drop for SelfEscapeGuard {
+    fn drop(&mut self) {
+        if !self.capture.self_esc_settle.is_zero() {
+            std::thread::sleep(self.capture.self_esc_settle);
+        }
+        let should_enable = {
+            let mut s = self.capture.state.lock().unwrap();
+            s.self_esc_depth = s.self_esc_depth.saturating_sub(1);
+            if s.self_esc_depth == 0 && s.run_active && !s.ext_active {
+                s.ext_active = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_enable {
+            let _ = self.capture.shell_ext.set_active(true);
+        }
+    }
+}
+
 /// Retry cooldown and exponential backoff state for background Portal authorization.
 #[derive(Debug, Default)]
 pub(crate) struct AuthBackoff {
@@ -133,10 +340,11 @@ struct Shared {
     observed: AtomicU64,
     agent: Mutex<Option<Arc<Agent>>>,
     token_path: Option<PathBuf>,
+    esc_capture: Arc<EscCapture>,
 }
 
 impl Shared {
-    fn new(token_path: Option<PathBuf>) -> Self {
+    fn new(token_path: Option<PathBuf>, esc_capture: Arc<EscCapture>) -> Self {
         Self {
             state: Mutex::new(SessionState::new()),
             cache: Arc::new(FrameCache::new()),
@@ -144,6 +352,7 @@ impl Shared {
             observed: AtomicU64::new(0),
             agent: Mutex::new(None),
             token_path,
+            esc_capture,
         }
     }
 
@@ -212,6 +421,7 @@ impl Shared {
     /// bump `generation` and notify the watched `Agent` without tearing down the
     /// ScreenCast/RemoteDesktop Portal session.
     fn on_shortcut_activated(&self) {
+        self.esc_capture.on_esc_pressed();
         self.generation.fetch_add(1, Ordering::SeqCst);
         if let Some(agent) = self.watched_agent() {
             agent.hand.escaped(monotonic());
@@ -233,12 +443,18 @@ impl WaylandBackend {
     /// Construct the Wayland backend immediately (non-blocking) and kick off Portal
     /// authorization + PipeWire capture asynchronously in the background.
     pub fn new() -> Self {
+        let shell_ext = Arc::new(ShellExtBridge::new());
+        let esc_capture = Arc::new(EscCapture::new(
+            shell_ext.clone(),
+            DOUBLE_ESC_GRACE,
+            SELF_ESC_SETTLE,
+        ));
         let backend = Self {
-            shared: Arc::new(Shared::new(None)),
+            shared: Arc::new(Shared::new(None, esc_capture)),
             pointer: Mutex::new((0.0, 0.0)),
             shortcuts: Mutex::new(None),
             shell_ext_stop: Mutex::new(None),
-            shell_ext: Arc::new(ShellExtBridge::new()),
+            shell_ext,
             auto_auth: true,
         };
         backend.trigger_auth();
@@ -248,12 +464,18 @@ impl WaylandBackend {
     /// Construct a detached backend for headless unit tests without connecting to D-Bus.
     #[cfg(test)]
     pub(crate) fn new_detached() -> Self {
+        let shell_ext = Arc::new(ShellExtBridge::unavailable());
+        let esc_capture = Arc::new(EscCapture::new(
+            shell_ext.clone(),
+            Duration::from_millis(80),
+            Duration::ZERO,
+        ));
         Self {
-            shared: Arc::new(Shared::new(None)),
+            shared: Arc::new(Shared::new(None, esc_capture)),
             pointer: Mutex::new((0.0, 0.0)),
             shortcuts: Mutex::new(None),
             shell_ext_stop: Mutex::new(None),
-            shell_ext: Arc::new(ShellExtBridge::unavailable()),
+            shell_ext,
             auto_auth: false,
         }
     }
@@ -261,12 +483,18 @@ impl WaylandBackend {
     /// Construct a detached backend with an isolated `restore_token` path for headless unit tests.
     #[cfg(test)]
     pub(crate) fn new_detached_with_token_path(token_path: PathBuf) -> Self {
+        let shell_ext = Arc::new(ShellExtBridge::unavailable());
+        let esc_capture = Arc::new(EscCapture::new(
+            shell_ext.clone(),
+            Duration::from_millis(80),
+            Duration::ZERO,
+        ));
         Self {
-            shared: Arc::new(Shared::new(Some(token_path))),
+            shared: Arc::new(Shared::new(Some(token_path), esc_capture)),
             pointer: Mutex::new((0.0, 0.0)),
             shortcuts: Mutex::new(None),
             shell_ext_stop: Mutex::new(None),
-            shell_ext: Arc::new(ShellExtBridge::unavailable()),
+            shell_ext,
             auto_auth: false,
         }
     }
@@ -274,8 +502,13 @@ impl WaylandBackend {
     /// Construct a detached backend with a custom `ShellExtBridge` for headless unit tests.
     #[cfg(test)]
     pub(crate) fn new_detached_with_shell_ext(shell_ext: Arc<ShellExtBridge>) -> Self {
+        let esc_capture = Arc::new(EscCapture::new(
+            shell_ext.clone(),
+            Duration::from_millis(80),
+            Duration::ZERO,
+        ));
         Self {
-            shared: Arc::new(Shared::new(None)),
+            shared: Arc::new(Shared::new(None, esc_capture)),
             pointer: Mutex::new((0.0, 0.0)),
             shortcuts: Mutex::new(None),
             shell_ext_stop: Mutex::new(None),
@@ -478,6 +711,10 @@ impl Backend for WaylandBackend {
         }
     }
 
+    fn set_active(&self, active: bool) {
+        self.shared.esc_capture.set_run_active(active);
+    }
+
     fn redraws(&self) -> Option<Arc<Redraws>> {
         Some(self.shared.cache.redraws.clone())
     }
@@ -527,6 +764,11 @@ impl Backend for WaylandBackend {
             };
         };
         let (w, h, _) = self.screen_size();
+        let _esc_guard = if input::action_injects_escape(action) {
+            self.shared.esc_capture.suspend_for_self_escape()
+        } else {
+            None
+        };
         input::perform(action, portal.as_ref(), &self.pointer, (w, h))?;
         if action.kind == "click" {
             if let Some((x, y)) = action.point() {
@@ -562,6 +804,7 @@ impl Backend for WaylandBackend {
 
 impl Drop for WaylandBackend {
     fn drop(&mut self) {
+        self.shared.esc_capture.release_immediate();
         if let Some(shortcuts) = self.shortcuts.lock().unwrap().take() {
             shortcuts.close();
         }
@@ -910,6 +1153,7 @@ mod tests {
         fail_ring: AtomicBool,
         focused: Mutex<Vec<u32>>,
         rings: Mutex<Vec<(i32, i32)>>,
+        active_calls: Mutex<Vec<bool>>,
     }
 
     impl shell_ext::ShellExtClient for MockExt {
@@ -936,6 +1180,10 @@ mod tests {
             self.rings.lock().unwrap().push((x, y));
             Ok(true)
         }
+        fn set_active(&self, active: bool) -> Result<bool, String> {
+            self.active_calls.lock().unwrap().push(active);
+            Ok(true)
+        }
     }
 
     #[test]
@@ -944,6 +1192,7 @@ mod tests {
             fail_ring: AtomicBool::new(false),
             focused: Mutex::new(Vec::new()),
             rings: Mutex::new(Vec::new()),
+            active_calls: Mutex::new(Vec::new()),
         });
         let bridge = Arc::new(ShellExtBridge::with_client(
             mock.clone(),
@@ -998,5 +1247,109 @@ mod tests {
         assert!(backend.windows().is_empty());
         assert_eq!(backend.focus(), (String::new(), String::new()));
         assert!(backend.activate("firefox").is_err());
+    }
+
+    #[test]
+    fn dynamic_esc_capture_tracks_agent_active_state_self_escape_double_esc_and_drop() {
+        use kalino_agent_core::http::Request;
+        use std::collections::HashMap;
+
+        let mock = Arc::new(MockExt {
+            fail_ring: AtomicBool::new(false),
+            focused: Mutex::new(Vec::new()),
+            rings: Mutex::new(Vec::new()),
+            active_calls: Mutex::new(Vec::new()),
+        });
+        let bridge = Arc::new(ShellExtBridge::with_client(
+            mock.clone(),
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            true,
+        ));
+        let backend = Arc::new(WaylandBackend::new_detached_with_shell_ext(bridge));
+        {
+            let mut s = backend.shared.state.lock().unwrap();
+            s.screen_ready = true;
+            s.input_ready = true;
+            s.active_input = Some(Arc::new(NoopPortal));
+        }
+        backend.shared.cache.set_logical_size(Some((1920, 1080)));
+        let linux = Arc::new(Linux::new(backend.clone()));
+        let agent = Agent::new(linux);
+        backend.watch(agent.clone());
+
+        let post_show = |body: serde_json::Value| {
+            agent.handle(Request {
+                method: "POST".into(),
+                path: "/show".into(),
+                query: HashMap::new(),
+                body: body.to_string().into_bytes(),
+                headers: HashMap::new(),
+            });
+        };
+
+        // Initially idle: no SetActive calls yet.
+        assert!(mock.active_calls.lock().unwrap().is_empty());
+
+        // 1. Acting turns dynamic Esc capture ON; repeated Acting is deduplicated.
+        post_show(json!({"state": "Acting", "status": "Acting", "label": "Click Save"}));
+        post_show(json!({"state": "Acting", "status": "Acting", "label": "Click OK"}));
+        assert_eq!(*mock.active_calls.lock().unwrap(), vec![true]);
+
+        // 2. Self-injected Escape suspends capture during perform and restores it afterwards.
+        let esc_action = Action::new("keys", "", Json::from_iter([("combo".into(), json!("esc"))]));
+        backend.perform(&esc_action).unwrap();
+        assert_eq!(*mock.active_calls.lock().unwrap(), vec![true, false, true]);
+
+        // 3. Normal transition to Done releases capture immediately (no recent user Esc).
+        post_show(json!({"state": "Done", "status": "Done"}));
+        assert_eq!(*mock.active_calls.lock().unwrap(), vec![true, false, true, false]);
+
+        // 4. Double-Esc within Hand::TWICE: first Esc + immediate Stopped keeps capture armed
+        //    during the grace window, and second Esc increments `twice` and releases capture.
+        mock.active_calls.lock().unwrap().clear();
+        post_show(json!({"state": "Acting", "status": "Acting"}));
+        assert_eq!(*mock.active_calls.lock().unwrap(), vec![true]);
+
+        backend.shared.on_shortcut_activated();
+        post_show(json!({"state": "Stopped", "status": "Stopped"}));
+        // Still armed during grace window so the second Esc is captured.
+        assert_eq!(*mock.active_calls.lock().unwrap(), vec![true]);
+
+        backend.shared.on_shortcut_activated();
+        // Second Esc completes the pair and releases capture immediately.
+        assert_eq!(*mock.active_calls.lock().unwrap(), vec![true, false]);
+        let esc = agent.hand.wait_escapes(0, 0.0);
+        assert_eq!(esc["escapes"], json!(2));
+        assert_eq!(esc["twice"], json!(1));
+
+        // 5. Single Esc + Stopped releases automatically after the grace window expires.
+        mock.active_calls.lock().unwrap().clear();
+        post_show(json!({"state": "Choose", "status": "Choose"}));
+        assert_eq!(*mock.active_calls.lock().unwrap(), vec![true]);
+        backend.shared.on_shortcut_activated();
+        post_show(json!({"state": "Paused", "status": "Paused"}));
+        assert_eq!(*mock.active_calls.lock().unwrap(), vec![true]);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while mock.active_calls.lock().unwrap().len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(*mock.active_calls.lock().unwrap(), vec![true, false]);
+
+        // 6. Dropping Agent while active releases capture immediately via Drop.
+        mock.active_calls.lock().unwrap().clear();
+        post_show(json!({"state": "Acting", "status": "Acting"}));
+        assert_eq!(*mock.active_calls.lock().unwrap(), vec![true]);
+        // Clear backend's strong ref to agent so dropping `agent` triggers Agent::drop.
+        *backend.shared.agent.lock().unwrap() = None;
+        drop(agent);
+        assert_eq!(*mock.active_calls.lock().unwrap(), vec![true, false]);
+
+        // 7. Dropping WaylandBackend directly while active also releases immediately.
+        mock.active_calls.lock().unwrap().clear();
+        backend.set_active(true);
+        assert_eq!(*mock.active_calls.lock().unwrap(), vec![true]);
+        drop(backend);
+        assert_eq!(*mock.active_calls.lock().unwrap(), vec![true, false]);
     }
 }

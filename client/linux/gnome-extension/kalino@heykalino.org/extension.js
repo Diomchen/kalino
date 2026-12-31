@@ -21,6 +21,7 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 const BUS_NAME = 'org.heykalino.Shell';
 const OBJECT_PATH = '/org/heykalino/Shell';
 const STOP_SHORTCUT_KEY = 'stop-shortcut';
+const ACTIVE_STOP_SHORTCUT_KEY = 'active-stop-shortcut';
 
 const RING_SIZE = 36;
 const RING_DURATION_MS = 300;
@@ -45,6 +46,10 @@ const DBUS_IFACE_XML = `
     <method name="ShowClickRing">
       <arg type="i" direction="in" name="x"/>
       <arg type="i" direction="in" name="y"/>
+      <arg type="b" direction="out" name="ok"/>
+    </method>
+    <method name="SetActive">
+      <arg type="b" direction="in" name="active"/>
       <arg type="b" direction="out" name="ok"/>
     </method>
     <signal name="StopRequested"/>
@@ -163,6 +168,20 @@ class KalinoShellService {
         return this._extension.showClickRing(x, y);
     }
 
+    /**
+     * Toggle active-run single-key Esc capture on behalf of the calling D-Bus client.
+     * Uses the GJS *Async convention so we receive `invocation` and can track
+     * `invocation.get_sender()` for automatic cleanup if the client disconnects or crashes.
+     *
+     * @param {[boolean]} params
+     * @param {Gio.DBusMethodInvocation} invocation
+     */
+    SetActiveAsync([active], invocation) {
+        const sender = invocation.get_sender();
+        const ok = this._extension.setActive(sender, Boolean(active));
+        invocation.return_value(new GLib.Variant('(b)', [ok]));
+    }
+
     _findWindowById(id) {
         for (const actor of global.get_window_actors()) {
             const win = actor.get_meta_window?.();
@@ -176,6 +195,8 @@ class KalinoShellService {
 export default class KalinoShellExtension extends Extension {
     enable() {
         this._activeRings = new Set();
+        this._activeSenders = new Map();
+        this._activeKeybindingRegistered = false;
         this._service = new KalinoShellService(this);
         this._dbusObj = Gio.DBusExportedObject.wrapJSObject(DBUS_IFACE_XML, this._service);
         this._dbusObj.export(Gio.DBus.session, OBJECT_PATH);
@@ -191,6 +212,8 @@ export default class KalinoShellExtension extends Extension {
     }
 
     disable() {
+        this._clearActiveSenders();
+        this._unregisterActiveStopShortcut();
         this._unregisterStopShortcut();
         this._clearClickRings();
 
@@ -237,6 +260,107 @@ export default class KalinoShellExtension extends Extension {
             this._keybindingRegistered = false;
         }
         this._settings = null;
+    }
+
+    /**
+     * Track whether a D-Bus client (`sender`) currently has an active agent run.
+     * Single-key Esc capture is bound only while at least one tracked client is active,
+     * and is immediately released if the client calls SetActive(false) or vanishes from D-Bus.
+     *
+     * @param {string|null} sender
+     * @param {boolean} active
+     * @returns {boolean}
+     */
+    setActive(sender, active) {
+        if (!sender || !this._activeSenders)
+            return false;
+
+        if (active) {
+            if (!this._settings)
+                return false;
+
+            if (!this._activeSenders.has(sender)) {
+                const watchId = Gio.bus_watch_name(
+                    Gio.BusType.SESSION,
+                    sender,
+                    Gio.BusNameWatcherFlags.NONE,
+                    null,
+                    () => this._onActiveSenderVanished(sender),
+                );
+                this._activeSenders.set(sender, watchId);
+            }
+            return this._registerActiveStopShortcut();
+        }
+
+        this._removeActiveSender(sender);
+        if (this._activeSenders.size === 0)
+            this._unregisterActiveStopShortcut();
+        return true;
+    }
+
+    _onActiveSenderVanished(sender) {
+        if (!this._activeSenders?.has(sender))
+            return;
+
+        this._removeActiveSender(sender);
+        if (this._activeSenders.size === 0)
+            this._unregisterActiveStopShortcut();
+    }
+
+    _removeActiveSender(sender) {
+        if (!this._activeSenders)
+            return;
+
+        const watchId = this._activeSenders.get(sender);
+        if (watchId !== undefined) {
+            this._activeSenders.delete(sender);
+            if (watchId)
+                Gio.bus_unwatch_name(watchId);
+        }
+    }
+
+    _clearActiveSenders() {
+        if (!this._activeSenders)
+            return;
+
+        for (const watchId of this._activeSenders.values()) {
+            if (watchId)
+                Gio.bus_unwatch_name(watchId);
+        }
+        this._activeSenders.clear();
+        this._activeSenders = null;
+    }
+
+    _registerActiveStopShortcut() {
+        if (this._activeKeybindingRegistered)
+            return true;
+        if (!this._settings)
+            return false;
+
+        try {
+            Main.wm.addKeybinding(
+                ACTIVE_STOP_SHORTCUT_KEY,
+                this._settings,
+                Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
+                Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW,
+                () => this._onStopShortcut(),
+            );
+            this._activeKeybindingRegistered = true;
+            return true;
+        } catch (err) {
+            console.warn(
+                `Kalino: failed to register dynamic '${ACTIVE_STOP_SHORTCUT_KEY}' keybinding: ${err.message}`,
+            );
+            this._activeKeybindingRegistered = false;
+            return false;
+        }
+    }
+
+    _unregisterActiveStopShortcut() {
+        if (this._activeKeybindingRegistered) {
+            Main.wm.removeKeybinding(ACTIVE_STOP_SHORTCUT_KEY);
+            this._activeKeybindingRegistered = false;
+        }
     }
 
     _onStopShortcut() {

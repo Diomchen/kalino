@@ -14,6 +14,9 @@ pub trait Desktop: Send + Sync {
     fn generation(&self) -> u64 { 0 }
     fn observed(&self, _generation: u64) {}
     fn check_input(&self, _generation: u64) -> Result<(), Error> { Ok(()) }
+    /// Notify the platform when an agent run becomes active (acting/choosing) or returns to idle.
+    /// Used by backends that dynamically capture single-key Esc only during active runs (e.g. GNOME Wayland).
+    fn set_active(&self, _active: bool) {}
     /// Whether near() and element_at() read this desktop's controls (GET /near and /element are listed only then).
     fn reads_controls(&self) -> bool { false }
     /// GET /near's answer (controls::BUDGET, controls::PARTIAL): what bears a name within `reach` of (x, y), read for
