@@ -89,6 +89,14 @@ fn with_a_window(agent: &Arc<Agent>, started: &Started, server: &Server, linux: 
         }
     }, "", || std::process::exit(0));
     let _ = linux.app.set(app.clone());
+    let toggle_app = app.clone();
+    linux.backend.on_toggle_window(Arc::new(move |force_show| {
+        if force_show == Some(true) {
+            toggle_app.open(None);
+        } else {
+            toggle_app.toggle();
+        }
+    }));
     let setup = window::setup(&folder.display().to_string(), &script, window::Layout::Panel, started.app,
                               window::menu(&agent.menu_state(), started.app), &icon(), ICON);
     let told = app.clone();

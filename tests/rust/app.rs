@@ -136,6 +136,33 @@ fn the_tray_menu_does_what_it_says() {
     assert!(!w.app.shown());
 }
 
+#[test]
+fn toggle_switches_between_open_and_hidden_and_recovers_from_minimized() {
+    let w = window();
+    w.commands();
+    assert!(!w.app.shown());
+
+    // Hidden -> open
+    w.app.toggle();
+    assert!(w.app.shown());
+    assert!(w.commands().contains(&window::show(Layout::Panel)));
+
+    // Shown -> hide
+    w.app.toggle();
+    assert!(!w.app.shown());
+    assert!(w.commands().contains(&window::hide()));
+
+    // Open in Window layout, then minimize -> toggle reopens in Window layout
+    w.app.open(Some(Layout::Window));
+    w.commands();
+    w.app.minimize();
+    assert!(!w.app.shown());
+    w.commands();
+    w.app.toggle();
+    assert!(w.app.shown());
+    assert!(w.commands().contains(&window::show(Layout::Window)));
+}
+
 #[cfg(unix)]
 #[test]
 fn as_the_app_it_runs_the_core_and_stops_it_before_it_quits() {

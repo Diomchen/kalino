@@ -26,6 +26,15 @@ pub const SHORTCUT_DESCRIPTION: &str = "Stop Kalino";
 /// Preferred global trigger matching Kalino's takeover/stop semantics.
 pub const PREFERRED_TRIGGER: &str = "<Super>Escape";
 
+/// Shortcut identifier for toggling Kalino's floating window on GNOME 48+ GlobalShortcuts Portal.
+pub const TOGGLE_SHORTCUT_ID: &str = "kalino-toggle";
+
+/// Human-readable description for the toggle shortcut in GNOME Settings / GlobalShortcuts.
+pub const TOGGLE_SHORTCUT_DESCRIPTION: &str = "Toggle Kalino window";
+
+/// Preferred global trigger for toggling Kalino's floating window.
+pub const TOGGLE_PREFERRED_TRIGGER: &str = "<Super>k";
+
 /// Parsed `org.freedesktop.portal.GlobalShortcuts::Activated` signal payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActivatedEvent {
@@ -35,11 +44,26 @@ pub struct ActivatedEvent {
 }
 
 /// Build the `a(sa{sv})` shortcuts list payload for `GlobalShortcuts.BindShortcuts`.
+#[allow(dead_code)]
 pub fn build_bind_shortcuts_payload() -> Vec<(&'static str, HashMap<&'static str, Value<'static>>)> {
-    let mut opts: HashMap<&'static str, Value<'static>> = HashMap::new();
-    opts.insert("description", Value::from(SHORTCUT_DESCRIPTION));
-    opts.insert("preferred_trigger", Value::from(PREFERRED_TRIGGER));
-    vec![(SHORTCUT_ID, opts)]
+    build_bind_shortcuts_payload_with_toggle(false)
+}
+
+/// Build the `a(sa{sv})` shortcuts list payload, optionally including `kalino-toggle`.
+pub fn build_bind_shortcuts_payload_with_toggle(
+    include_toggle: bool,
+) -> Vec<(&'static str, HashMap<&'static str, Value<'static>>)> {
+    let mut stop_opts: HashMap<&'static str, Value<'static>> = HashMap::new();
+    stop_opts.insert("description", Value::from(SHORTCUT_DESCRIPTION));
+    stop_opts.insert("preferred_trigger", Value::from(PREFERRED_TRIGGER));
+    let mut shortcuts = vec![(SHORTCUT_ID, stop_opts)];
+    if include_toggle {
+        let mut toggle_opts: HashMap<&'static str, Value<'static>> = HashMap::new();
+        toggle_opts.insert("description", Value::from(TOGGLE_SHORTCUT_DESCRIPTION));
+        toggle_opts.insert("preferred_trigger", Value::from(TOGGLE_PREFERRED_TRIGGER));
+        shortcuts.push((TOGGLE_SHORTCUT_ID, toggle_opts));
+    }
+    shortcuts
 }
 
 /// Parse the deserialized body of `org.freedesktop.portal.GlobalShortcuts::Activated`.
@@ -91,7 +115,24 @@ pub struct GlobalShortcutsHandle {
 impl GlobalShortcutsHandle {
     /// Start probing and binding `org.freedesktop.portal.GlobalShortcuts` asynchronously in a
     /// non-blocking background thread. Returns immediately.
+    #[allow(dead_code)]
     pub fn start(on_activated: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self::start_inner(on_activated, None)
+    }
+
+    /// Start probing and binding both `kalino-stop` and `kalino-toggle` asynchronously in a
+    /// non-blocking background thread. Returns immediately.
+    pub fn start_with_toggle(
+        on_stop: Arc<dyn Fn() + Send + Sync>,
+        on_toggle: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self::start_inner(on_stop, Some(on_toggle))
+    }
+
+    fn start_inner(
+        on_stop: Arc<dyn Fn() + Send + Sync>,
+        on_toggle: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
         let stopped = Arc::new(AtomicBool::new(false));
         let session = Arc::new(Mutex::new(None));
 
@@ -100,7 +141,7 @@ impl GlobalShortcutsHandle {
         let _ = std::thread::Builder::new()
             .name("kalino-portal-shortcuts".into())
             .spawn(move || {
-                run_global_shortcuts(thread_stopped, thread_session, on_activated);
+                run_global_shortcuts(thread_stopped, thread_session, on_stop, on_toggle);
             });
 
         Self { stopped, session }
@@ -125,7 +166,8 @@ impl Drop for GlobalShortcutsHandle {
 fn run_global_shortcuts(
     stopped: Arc<AtomicBool>,
     session_slot: Arc<Mutex<Option<(Connection, OwnedObjectPath)>>>,
-    on_activated: Arc<dyn Fn() + Send + Sync>,
+    on_stop: Arc<dyn Fn() + Send + Sync>,
+    on_toggle: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
     if stopped.load(Ordering::SeqCst) {
         return;
@@ -209,9 +251,10 @@ fn run_global_shortcuts(
     };
 
     // 2. GlobalShortcuts.BindShortcuts
+    let include_toggle = on_toggle.is_some();
     let bind_token = portal::next_token("gs_bind");
     let bind_result = portal::portal_request(&conn, &bind_token, || {
-        let shortcuts = build_bind_shortcuts_payload();
+        let shortcuts = build_bind_shortcuts_payload_with_toggle(include_toggle);
         let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
         opts.insert("handle_token", Value::from(bind_token.as_str()));
         gs_proxy.call("BindShortcuts", &(&session_handle, shortcuts, "", opts))
@@ -240,7 +283,11 @@ fn run_global_shortcuts(
         {
             let event = parse_activated_signal(body);
             if matches_shortcut(&event, &expected_session, SHORTCUT_ID) {
-                on_activated();
+                on_stop();
+            } else if matches_shortcut(&event, &expected_session, TOGGLE_SHORTCUT_ID) {
+                if let Some(ref cb) = on_toggle {
+                    cb();
+                }
             }
         }
     }
@@ -332,5 +379,29 @@ mod tests {
         handle.close();
         drop(handle);
         assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn bind_shortcuts_payload_with_toggle_includes_both_stop_and_toggle() {
+        let payload = build_bind_shortcuts_payload_with_toggle(true);
+        assert_eq!(payload.len(), 2);
+        assert_eq!(payload[0].0, SHORTCUT_ID);
+        assert_eq!(payload[1].0, TOGGLE_SHORTCUT_ID);
+        assert_eq!(
+            payload[1]
+                .1
+                .get("description")
+                .and_then(|v| v.downcast_ref::<String>().ok())
+                .as_deref(),
+            Some(TOGGLE_SHORTCUT_DESCRIPTION)
+        );
+        assert_eq!(
+            payload[1]
+                .1
+                .get("preferred_trigger")
+                .and_then(|v| v.downcast_ref::<String>().ok())
+                .as_deref(),
+            Some(TOGGLE_PREFERRED_TRIGGER)
+        );
     }
 }

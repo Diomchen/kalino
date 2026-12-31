@@ -7,7 +7,9 @@ Kalino works out of the box on GNOME Wayland without this extension using XDG De
 - Global window list, geometry, and front-to-back stacking order (for occlusion-aware AT-SPI2 targeting)
 - Window focus / activation by app class, title, or window ID
 - Floating panel always-on-top (`SetAbove`) and right-edge panel positioning/docking (`GetWorkArea` + `MoveWindow`) on GNOME Wayland
+- Floating window anti-occlusion during screenshots and pointer passthrough during overlapping clicks/moves/drags/scrolls (`SetWindowHidden`, with automatic client-disconnect and 10s safety-timeout recovery so the window can never stay stuck hidden)
 - Lightweight, non-reactive click-ring visual feedback at click coordinates
+- Global show/hide toggle shortcut (`toggle-shortcut`, default `<Super>k`, emitting `ToggleRequested`) so Kalino's floating window can be toggled and refocused anytime on native GNOME without an AppIndicator tray icon
 - Global stop/takeover shortcuts:
   - Dynamic single-key `Esc` (`active-stop-shortcut`) temporarily captured **only while a Kalino agent run is active** (via `SetActive(true)` on `org.heykalino.Shell`), supporting both single-`Esc` stop and double-`Esc` within 0.5s halt, and released immediately when idle or if `kalino-agent` disconnects/crashes so normal applications receive `Esc` undisturbed
   - Always-on `<Super>Escape` fallback (`stop-shortcut`), enabling reliable takeover on GNOME 45–48 even without `GlobalShortcuts` Portal
@@ -86,7 +88,7 @@ gdbus call --session \
 
 To keep window geometry/focus enabled while disabling the click-ring overlay in `kalino-agent`, set `KALINO_CLICK_RING=0` in the agent's environment.
 
-Monitor the global stop shortcut signal (`StopRequested`), then press `<Super>Escape`:
+Monitor the global shortcut signals (`StopRequested` and `ToggleRequested`), then press `<Super>Escape` or `<Super>k`:
 
 ```sh
 gdbus monitor --session \
@@ -94,7 +96,7 @@ gdbus monitor --session \
   --object-path /org/heykalino/Shell
 ```
 
-Customize the always-on fallback stop shortcut or the dynamic active-run single-key shortcut (or disable either with `[]`):
+Customize the always-on fallback stop shortcut, the dynamic active-run single-key shortcut, or the global show/hide window toggle shortcut (or disable any of them with `[]`):
 
 ```sh
 gsettings --schemadir ~/.local/share/gnome-shell/extensions/kalino@heykalino.org/schemas \
@@ -102,6 +104,9 @@ gsettings --schemadir ~/.local/share/gnome-shell/extensions/kalino@heykalino.org
 
 gsettings --schemadir ~/.local/share/gnome-shell/extensions/kalino@heykalino.org/schemas \
   set org.gnome.shell.extensions.kalino active-stop-shortcut "['Escape']"
+
+gsettings --schemadir ~/.local/share/gnome-shell/extensions/kalino@heykalino.org/schemas \
+  set org.gnome.shell.extensions.kalino toggle-shortcut "['<Super>k']"
 ```
 
 Test dynamic single-key `Esc` capture via D-Bus (`SetActive(true)` binds `active-stop-shortcut` for the calling bus connection; `SetActive(false)` or closing the connection immediately releases it):
@@ -111,6 +116,15 @@ gdbus call --session \
   --dest org.heykalino.Shell \
   --object-path /org/heykalino/Shell \
   --method org.heykalino.Shell.SetActive true
+```
+
+Temporarily hide a window from compositor capture (`passthrough=false`) or both capture and pointer hit-testing (`passthrough=true`) via `SetWindowHidden(id, hidden, passthrough)` (automatically restored on `hidden=false`, client D-Bus disconnect, or 10s safety timeout):
+
+```sh
+gdbus call --session \
+  --dest org.heykalino.Shell \
+  --object-path /org/heykalino/Shell \
+  --method org.heykalino.Shell.SetWindowHidden 12345 true false
 ```
 
 ## Disable / Uninstall

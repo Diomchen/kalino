@@ -40,6 +40,13 @@ use zbus::zvariant::OwnedObjectPath;
 /// Brief wait for the first PipeWire frame when the stream is already active.
 const FIRST_FRAME_WAIT: Duration = Duration::from_millis(500);
 
+/// Bounded wait for a fresh PipeWire frame after hiding Kalino's own window during `grab()`.
+const FRESH_FRAME_WAIT: Duration = Duration::from_millis(120);
+
+/// Brief compositor settle before/after pointer injection while Kalino's window is hidden
+/// with input passthrough.
+const POINTER_PASSTHROUGH_SETTLE: Duration = Duration::from_millis(15);
+
 /// Cooldown after the user explicitly cancels the GNOME Portal authorization dialog so the
 /// next `grab()`/`perform()` does not immediately re-pop the dialog.
 pub(crate) const CANCELLED_COOLDOWN: Duration = Duration::from_secs(30);
@@ -137,12 +144,174 @@ pub(crate) fn compute_window_position(
     }
 }
 
+/// Whether `kind` is a pointer action that targets screen coordinates and could inadvertently
+/// hit Kalino's own floating window.
+pub(crate) fn is_pointer_action(kind: &str) -> bool {
+    matches!(
+        kind,
+        "click" | "move" | "drag" | "mouse_down" | "mouse_up" | "scroll"
+    )
+}
+
+/// Whether `win` (in global logical coordinates) overlaps the captured monitor rectangle
+/// `(origin.0, origin.1, screen_size.0, screen_size.1)`.
+pub(crate) fn rect_intersects_screen(
+    win: &ShellWindow,
+    origin: (i32, i32),
+    screen_size: (f64, f64),
+) -> bool {
+    if win.width <= 0 || win.height <= 0 {
+        return false;
+    }
+    let (sw, sh) = screen_size;
+    if sw <= 0.0 || sh <= 0.0 {
+        return true;
+    }
+    let wx0 = f64::from(win.x);
+    let wy0 = f64::from(win.y);
+    let wx1 = f64::from(win.x.saturating_add(win.width));
+    let wy1 = f64::from(win.y.saturating_add(win.height));
+    let sx0 = f64::from(origin.0);
+    let sy0 = f64::from(origin.1);
+    let sx1 = sx0 + sw;
+    let sy1 = sy0 + sh;
+    wx0 < sx1 && wx1 > sx0 && wy0 < sy1 && wy1 > sy0
+}
+
+/// Exact Liang-Barsky intersection test between line segment `start -> end` and
+/// rectangle `(rx0, ry0, rx1, ry1)`.
+fn segment_intersects_rect(
+    (x0, y0): (f64, f64),
+    (x1, y1): (f64, f64),
+    (rx0, ry0, rx1, ry1): (f64, f64, f64, f64),
+) -> bool {
+    if rx0 >= rx1 || ry0 >= ry1 {
+        return false;
+    }
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    if dx == 0.0 && dy == 0.0 {
+        return x0 >= rx0 && x0 < rx1 && y0 >= ry0 && y0 < ry1;
+    }
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    let checks = [
+        (-dx, x0 - rx0),
+        (dx, rx1 - x0),
+        (-dy, y0 - ry0),
+        (dy, ry1 - y0),
+    ];
+    for (p, q) in checks {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return false;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return false;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    t0 <= t1
+}
+
+/// Whether a pointer `action` (with stream-local coordinates translated by `origin`, plus
+/// `current_pointer` for drags or relative/current-cursor actions) overlaps `win`.
+pub(crate) fn pointer_overlaps_window(
+    win: &ShellWindow,
+    origin: (i32, i32),
+    action: &Action,
+    current_pointer: (f64, f64),
+) -> bool {
+    if !is_pointer_action(&action.kind) || win.width <= 0 || win.height <= 0 {
+        return false;
+    }
+    let rx0 = f64::from(win.x);
+    let ry0 = f64::from(win.y);
+    let rx1 = f64::from(win.x.saturating_add(win.width));
+    let ry1 = f64::from(win.y.saturating_add(win.height));
+    let ox = f64::from(origin.0);
+    let oy = f64::from(origin.1);
+
+    if action.kind == "drag" {
+        if let Some((tx, ty)) = action.point() {
+            return segment_intersects_rect(
+                (current_pointer.0 + ox, current_pointer.1 + oy),
+                (tx + ox, ty + oy),
+                (rx0, ry0, rx1, ry1),
+            );
+        }
+    }
+
+    let (lx, ly) = action.point().unwrap_or(current_pointer);
+    let gx = lx + ox;
+    let gy = ly + oy;
+    gx >= rx0 && gx < rx1 && gy >= ry0 && gy < ry1
+}
+
+/// RAII guard that temporarily hides Kalino's floating window via `org.heykalino.Shell::SetWindowHidden`
+/// and guarantees restoration on drop (including early error returns or panics).
+struct OwnWindowHideGuard {
+    shell_ext: Arc<ShellExtBridge>,
+    window_id: u32,
+    passthrough: bool,
+    post_settle: Duration,
+}
+
+impl OwnWindowHideGuard {
+    fn acquire(
+        shell_ext: &Arc<ShellExtBridge>,
+        window_id: u32,
+        passthrough: bool,
+        pre_settle: Duration,
+        post_settle: Duration,
+    ) -> Option<Self> {
+        if !shell_ext.set_window_hidden(window_id, true, passthrough) {
+            return None;
+        }
+        if !pre_settle.is_zero() {
+            std::thread::sleep(pre_settle);
+        }
+        Some(Self {
+            shell_ext: shell_ext.clone(),
+            window_id,
+            passthrough,
+            post_settle,
+        })
+    }
+}
+
+impl Drop for OwnWindowHideGuard {
+    fn drop(&mut self) {
+        if !self.post_settle.is_zero() {
+            std::thread::sleep(self.post_settle);
+        }
+        let _ = self
+            .shell_ext
+            .set_window_hidden(self.window_id, false, self.passthrough);
+    }
+}
+
 struct OwnWindowWatchState {
     in_flight: bool,
     epoch: u64,
     desired_layout: Layout,
     deadline: Instant,
     last_positioned: Option<(u32, Layout)>,
+    focus_pending: bool,
     stopped: bool,
 }
 
@@ -175,6 +344,7 @@ impl OwnWindowWatcher {
                 desired_layout: Layout::Panel,
                 deadline: Instant::now(),
                 last_positioned: None,
+                focus_pending: false,
                 stopped: false,
             }),
             shell_ext,
@@ -222,6 +392,13 @@ impl OwnWindowWatcher {
         }
     }
 
+    fn request_focus(&self) {
+        let mut s = self.state.lock().unwrap();
+        if !s.stopped {
+            s.focus_pending = true;
+        }
+    }
+
     fn stop(&self) {
         let mut s = self.state.lock().unwrap();
         s.stopped = true;
@@ -230,19 +407,21 @@ impl OwnWindowWatcher {
 
     fn run_loop(&self) {
         loop {
-            let (epoch, layout, last_positioned) = {
+            let (epoch, layout, last_positioned, focus_pending) = {
                 let mut s = self.state.lock().unwrap();
                 if s.stopped || Instant::now() >= s.deadline {
                     s.in_flight = false;
+                    s.focus_pending = false;
                     return;
                 }
-                (s.epoch, s.desired_layout, s.last_positioned)
+                (s.epoch, s.desired_layout, s.last_positioned, s.focus_pending)
             };
 
             if !self.shell_ext.is_available() {
                 let mut s = self.state.lock().unwrap();
                 if s.epoch == epoch || s.stopped {
                     s.in_flight = false;
+                    s.focus_pending = false;
                     return;
                 }
                 continue;
@@ -274,8 +453,15 @@ impl OwnWindowWatcher {
                         }
                     }
 
+                    if focus_pending {
+                        let _ = self.shell_ext.focus_window(win.id);
+                    }
+
                     let mut s = self.state.lock().unwrap();
                     s.last_positioned = Some((win.id, layout));
+                    if focus_pending {
+                        s.focus_pending = false;
+                    }
                     if s.epoch == epoch || s.stopped {
                         s.in_flight = false;
                         return;
@@ -567,12 +753,15 @@ impl SessionState {
     }
 }
 
+type ToggleCallback = Arc<dyn Fn(Option<bool>) + Send + Sync>;
+
 struct Shared {
     state: Mutex<SessionState>,
     cache: Arc<FrameCache>,
     generation: AtomicU64,
     observed: AtomicU64,
     agent: Mutex<Option<Arc<Agent>>>,
+    toggle_window: Mutex<Option<ToggleCallback>>,
     token_path: Option<PathBuf>,
     esc_capture: Arc<EscCapture>,
 }
@@ -585,6 +774,7 @@ impl Shared {
             generation: AtomicU64::new(0),
             observed: AtomicU64::new(0),
             agent: Mutex::new(None),
+            toggle_window: Mutex::new(None),
             token_path,
             esc_capture,
         }
@@ -592,6 +782,10 @@ impl Shared {
 
     fn set_agent(&self, agent: Arc<Agent>) {
         *self.agent.lock().unwrap() = Some(agent);
+    }
+
+    fn set_toggle_window(&self, callback: ToggleCallback) {
+        *self.toggle_window.lock().unwrap() = Some(callback);
     }
 
     fn watched_agent(&self) -> Option<Arc<Agent>> {
@@ -661,6 +855,34 @@ impl Shared {
             agent.hand.escaped(monotonic());
         }
     }
+    /// Handle a global show/hide window toggle activation (from `org.heykalino.Shell::ToggleRequested`
+    /// or `GlobalShortcuts` Portal `kalino-toggle`).
+    ///
+    /// When the companion extension is available and Kalino's window is not currently visible on
+    /// the active workspace (e.g. hidden or minimized externally via GNOME Shell), requests focus
+    /// via `own_window` and invokes the callback with `Some(true)` to bring it up. Otherwise
+    /// invokes the callback with `None` for normal toggle.
+    fn on_toggle_activated(
+        &self,
+        shell_ext: &ShellExtBridge,
+        own_window: &OwnWindowWatcher,
+        own_pid: u32,
+    ) {
+        let Some(callback) = self.toggle_window.lock().unwrap().clone() else {
+            return;
+        };
+        if shell_ext.is_available() {
+            let visible_here = shell_ext
+                .list_windows_parsed()
+                .is_some_and(|wins| find_own_window(&wins, own_pid).is_some());
+            if !visible_here {
+                own_window.request_focus();
+                callback(Some(true));
+                return;
+            }
+        }
+        callback(None);
+    }
 }
 
 /// Wayland display & input backend backed by XDG Desktop Portal + PipeWire.
@@ -671,6 +893,9 @@ pub struct WaylandBackend {
     shell_ext_stop: Mutex<Option<ShellExtStopHandle>>,
     shell_ext: Arc<ShellExtBridge>,
     own_window: Arc<OwnWindowWatcher>,
+    own_pid: u32,
+    fresh_frame_wait: Duration,
+    passthrough_settle: Duration,
     auto_auth: bool,
 }
 
@@ -685,10 +910,11 @@ impl WaylandBackend {
             SELF_ESC_SETTLE,
         ));
         let shared = Arc::new(Shared::new(None, esc_capture));
+        let own_pid = std::process::id();
         let own_window = Arc::new(OwnWindowWatcher::new(
             shell_ext.clone(),
             shared.cache.clone(),
-            std::process::id(),
+            own_pid,
             OWN_WINDOW_WATCH_TIMEOUT,
             OWN_WINDOW_POLL_INTERVAL,
         ));
@@ -699,6 +925,9 @@ impl WaylandBackend {
             shell_ext_stop: Mutex::new(None),
             shell_ext,
             own_window,
+            own_pid,
+            fresh_frame_wait: FRESH_FRAME_WAIT,
+            passthrough_settle: POINTER_PASSTHROUGH_SETTLE,
             auto_auth: true,
         };
         backend.trigger_auth();
@@ -715,10 +944,11 @@ impl WaylandBackend {
             Duration::ZERO,
         ));
         let shared = Arc::new(Shared::new(None, esc_capture));
+        let own_pid = std::process::id();
         let own_window = Arc::new(OwnWindowWatcher::new(
             shell_ext.clone(),
             shared.cache.clone(),
-            std::process::id(),
+            own_pid,
             Duration::from_millis(300),
             Duration::from_millis(5),
         ));
@@ -729,6 +959,9 @@ impl WaylandBackend {
             shell_ext_stop: Mutex::new(None),
             shell_ext,
             own_window,
+            own_pid,
+            fresh_frame_wait: Duration::from_millis(40),
+            passthrough_settle: Duration::ZERO,
             auto_auth: false,
         }
     }
@@ -743,10 +976,11 @@ impl WaylandBackend {
             Duration::ZERO,
         ));
         let shared = Arc::new(Shared::new(Some(token_path), esc_capture));
+        let own_pid = std::process::id();
         let own_window = Arc::new(OwnWindowWatcher::new(
             shell_ext.clone(),
             shared.cache.clone(),
-            std::process::id(),
+            own_pid,
             Duration::from_millis(300),
             Duration::from_millis(5),
         ));
@@ -757,6 +991,9 @@ impl WaylandBackend {
             shell_ext_stop: Mutex::new(None),
             shell_ext,
             own_window,
+            own_pid,
+            fresh_frame_wait: Duration::from_millis(40),
+            passthrough_settle: Duration::ZERO,
             auto_auth: false,
         }
     }
@@ -793,8 +1030,19 @@ impl WaylandBackend {
             shell_ext_stop: Mutex::new(None),
             shell_ext,
             own_window,
+            own_pid,
+            fresh_frame_wait: Duration::from_millis(40),
+            passthrough_settle: Duration::ZERO,
             auto_auth: false,
         }
+    }
+
+    fn current_own_window(&self) -> Option<ShellWindow> {
+        if !self.shell_ext.is_available() {
+            return None;
+        }
+        let windows = self.shell_ext.list_windows_parsed()?;
+        find_own_window(&windows, self.own_pid).cloned()
     }
 
     /// Attempt to reserve a new authorization epoch at `now`, respecting in-flight state,
@@ -975,20 +1223,42 @@ impl Backend for WaylandBackend {
             let mut slot = self.shortcuts.lock().unwrap();
             if slot.is_none() {
                 let shared = self.shared.clone();
-                *slot = Some(GlobalShortcutsHandle::start(Arc::new(move || {
-                    shared.on_shortcut_activated();
-                })));
+                let shared_toggle = self.shared.clone();
+                let ext_toggle = self.shell_ext.clone();
+                let own_toggle = self.own_window.clone();
+                let own_pid = self.own_pid;
+                *slot = Some(GlobalShortcutsHandle::start_with_toggle(
+                    Arc::new(move || {
+                        shared.on_shortcut_activated();
+                    }),
+                    Arc::new(move || {
+                        shared_toggle.on_toggle_activated(&ext_toggle, &own_toggle, own_pid);
+                    }),
+                ));
             }
             drop(slot);
 
             let mut ext_slot = self.shell_ext_stop.lock().unwrap();
             if ext_slot.is_none() {
                 let shared = self.shared.clone();
-                *ext_slot = Some(ShellExtStopHandle::start(Arc::new(move || {
-                    shared.on_shortcut_activated();
-                })));
+                let shared_toggle = self.shared.clone();
+                let ext_toggle = self.shell_ext.clone();
+                let own_toggle = self.own_window.clone();
+                let own_pid = self.own_pid;
+                *ext_slot = Some(ShellExtStopHandle::start_with_toggle(
+                    Arc::new(move || {
+                        shared.on_shortcut_activated();
+                    }),
+                    Arc::new(move || {
+                        shared_toggle.on_toggle_activated(&ext_toggle, &own_toggle, own_pid);
+                    }),
+                ));
             }
         }
+    }
+
+    fn on_toggle_window(&self, callback: Arc<dyn Fn(Option<bool>) + Send + Sync>) {
+        self.shared.set_toggle_window(callback);
     }
 
     fn set_active(&self, active: bool) {
@@ -1016,6 +1286,35 @@ impl Backend for WaylandBackend {
     }
 
     fn grab(&self) -> Result<Frame, Error> {
+        if self.shared.cache.has_frame_or_streaming() {
+            let (sw, sh, _) = self.screen_size();
+            let origin = self.screen_origin();
+            if let Some(win) = self
+                .current_own_window()
+                .filter(|w| rect_intersects_screen(w, origin, (sw, sh)))
+            {
+                let seq_before = self.shared.cache.frame_seq();
+                let guard = OwnWindowHideGuard::acquire(
+                    &self.shell_ext,
+                    win.id,
+                    false,
+                    Duration::ZERO,
+                    Duration::ZERO,
+                );
+                if guard.is_some() {
+                    let frame = self
+                        .shared
+                        .cache
+                        .wait_newer_than(seq_before, self.fresh_frame_wait)
+                        .or_else(|| self.shared.cache.latest(FIRST_FRAME_WAIT));
+                    drop(guard);
+                    if let Some(frame) = frame {
+                        return Ok(frame);
+                    }
+                }
+            }
+        }
+
         if let Some(frame) = self.shared.cache.latest(FIRST_FRAME_WAIT) {
             return Ok(frame);
         }
@@ -1057,7 +1356,26 @@ impl Backend for WaylandBackend {
         } else {
             None
         };
-        input::perform(action, portal.as_ref(), &self.pointer, (w, h))?;
+        let hide_guard = if is_pointer_action(&action.kind) {
+            let origin = self.screen_origin();
+            let cur_ptr = *self.pointer.lock().unwrap();
+            self.current_own_window()
+                .filter(|win| pointer_overlaps_window(win, origin, action, cur_ptr))
+                .and_then(|win| {
+                    OwnWindowHideGuard::acquire(
+                        &self.shell_ext,
+                        win.id,
+                        true,
+                        self.passthrough_settle,
+                        self.passthrough_settle,
+                    )
+                })
+        } else {
+            None
+        };
+        let res = input::perform(action, portal.as_ref(), &self.pointer, (w, h));
+        drop(hide_guard);
+        res?;
         if action.kind == "click" {
             if let Some((x, y)) = action.point() {
                 let (ox, oy) = self.screen_origin();
@@ -1479,6 +1797,14 @@ mod tests {
             self.active_calls.lock().unwrap().push(active);
             Ok(true)
         }
+        fn set_window_hidden(
+            &self,
+            _id: u32,
+            _hidden: bool,
+            _passthrough: bool,
+        ) -> Result<bool, String> {
+            Ok(true)
+        }
     }
 
     #[test]
@@ -1737,8 +2063,11 @@ mod tests {
         owned: AtomicBool,
         windows_json: Mutex<String>,
         work_area: Mutex<Result<(i32, i32, i32, i32), String>>,
+        fail_hidden: Mutex<Option<String>>,
         above_calls: Mutex<Vec<(u32, bool)>>,
         move_calls: Mutex<Vec<(u32, i32, i32)>>,
+        focus_calls: Mutex<Vec<u32>>,
+        hidden_calls: Mutex<Vec<(u32, bool, bool)>>,
         list_calls: AtomicUsize,
     }
 
@@ -1748,8 +2077,11 @@ mod tests {
                 owned: AtomicBool::new(true),
                 windows_json: Mutex::new(windows_json.to_string()),
                 work_area: Mutex::new(Ok((0, 32, 1920, 1048))),
+                fail_hidden: Mutex::new(None),
                 above_calls: Mutex::new(Vec::new()),
                 move_calls: Mutex::new(Vec::new()),
+                focus_calls: Mutex::new(Vec::new()),
+                hidden_calls: Mutex::new(Vec::new()),
                 list_calls: AtomicUsize::new(0),
             }
         }
@@ -1763,7 +2095,8 @@ mod tests {
             self.list_calls.fetch_add(1, Ordering::SeqCst);
             Ok(self.windows_json.lock().unwrap().clone())
         }
-        fn focus_window(&self, _id: u32) -> Result<bool, String> {
+        fn focus_window(&self, id: u32) -> Result<bool, String> {
+            self.focus_calls.lock().unwrap().push(id);
             Ok(true)
         }
         fn set_above(&self, id: u32, above: bool) -> Result<bool, String> {
@@ -1781,6 +2114,18 @@ mod tests {
             Ok(true)
         }
         fn set_active(&self, _active: bool) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn set_window_hidden(
+            &self,
+            id: u32,
+            hidden: bool,
+            passthrough: bool,
+        ) -> Result<bool, String> {
+            if let Some(err) = self.fail_hidden.lock().unwrap().clone() {
+                return Err(err);
+            }
+            self.hidden_calls.lock().unwrap().push((id, hidden, passthrough));
             Ok(true)
         }
     }
@@ -1899,5 +2244,229 @@ mod tests {
         }
         assert_eq!(*older.above_calls.lock().unwrap(), vec![(55, true)]);
         assert_eq!(*older.move_calls.lock().unwrap(), vec![(55, 3464, 108)]);
+    }
+
+    #[test]
+    fn grab_hides_own_window_waits_for_fresh_frame_and_restores_via_raii_guard() {
+        let own_json = r#"[
+            {"id": 99, "title": "Kalino", "wm_class": "kalino-agent", "pid": 4242, "x": 1544, "y": 137, "width": 360, "height": 734, "focused": false, "minimized": false, "above": true}
+        ]"#;
+        let mock = Arc::new(DynamicOwnWindowExt::new(own_json));
+        let bridge = Arc::new(ShellExtBridge::with_client(
+            mock.clone(),
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            true,
+        ));
+        let backend = Arc::new(WaylandBackend::new_detached_with_shell_ext_and_pid(bridge, 4242));
+        backend.shared.cache.set_logical_size(Some((1920, 1080)));
+        backend.shared.cache.set_position((0, 0));
+        backend.shared.cache.set_streaming(true);
+        let old_frame = Frame::new(2, 2, vec![10u8; 16]).unwrap();
+        backend.shared.cache.update_frame(old_frame);
+
+        // Background thread simulates PipeWire delivering a clean frame once SetWindowHidden(99, true, false) fires.
+        let mock_bg = mock.clone();
+        let cache_bg = backend.shared.cache.clone();
+        let producer = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < deadline {
+                if mock_bg.hidden_calls.lock().unwrap().contains(&(99, true, false)) {
+                    let clean_frame = Frame::new(2, 2, vec![222u8; 16]).unwrap();
+                    cache_bg.update_frame(clean_frame);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        let grabbed = backend.grab().expect("grab should return fresh clean frame");
+        producer.join().unwrap();
+        assert_eq!(grabbed.pixels[0], 222);
+        assert_eq!(
+            *mock.hidden_calls.lock().unwrap(),
+            vec![(99, true, false), (99, false, false)]
+        );
+
+        // When own window is on another monitor, grab() does not hide it.
+        mock.hidden_calls.lock().unwrap().clear();
+        backend.shared.cache.set_position((1920, 0));
+        let _ = backend.grab().unwrap();
+        assert!(mock.hidden_calls.lock().unwrap().is_empty());
+
+        // Older extension returning UnknownMethod degrades gracefully without invalidating bridge.
+        backend.shared.cache.set_position((0, 0));
+        *mock.fail_hidden.lock().unwrap() =
+            Some("org.freedesktop.DBus.Error.UnknownMethod: No such method 'SetWindowHidden'".into());
+        let fallback = backend.grab().expect("grab should still succeed on UnknownMethod");
+        assert_eq!(fallback.pixels[0], 222);
+        assert!(backend.shell_ext.is_available());
+    }
+
+    #[test]
+    fn perform_hides_own_window_with_passthrough_only_on_overlapping_pointer_actions() {
+        struct FailingPointerPortal;
+        impl PortalInput for FailingPointerPortal {
+            fn pointer_motion_absolute(&self, _x: f64, _y: f64) -> Result<(), Error> {
+                unable("simulated motion failure")
+            }
+            fn pointer_button(&self, _button: i32, _pressed: bool) -> Result<(), Error> {
+                Ok(())
+            }
+            fn pointer_axis_discrete(&self, _axis: u32, _steps: i32) -> Result<(), Error> {
+                Ok(())
+            }
+            fn keyboard_keysym(&self, _keysym: i32, _pressed: bool) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        let own_json = r#"[
+            {"id": 99, "title": "Kalino", "wm_class": "kalino-agent", "pid": 4242, "x": 1500, "y": 100, "width": 360, "height": 700, "focused": false, "minimized": false, "above": true}
+        ]"#;
+        let mock = Arc::new(DynamicOwnWindowExt::new(own_json));
+        let bridge = Arc::new(ShellExtBridge::with_client(
+            mock.clone(),
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            true,
+        ));
+        let backend = WaylandBackend::new_detached_with_shell_ext_and_pid(bridge, 4242);
+        {
+            let mut s = backend.shared.state.lock().unwrap();
+            s.screen_ready = true;
+            s.input_ready = true;
+            s.active_input = Some(Arc::new(NoopPortal));
+        }
+        backend.shared.cache.set_logical_size(Some((1920, 1080)));
+        backend.shared.cache.set_position((0, 0));
+
+        // 1. Click outside own window: no SetWindowHidden calls.
+        let click_outside = Action::new(
+            "click",
+            "",
+            Json::from_iter([("x".into(), json!(200)), ("y".into(), json!(200))]),
+        );
+        backend.perform(&click_outside).unwrap();
+        assert!(mock.hidden_calls.lock().unwrap().is_empty());
+
+        // 2. Click overlapping own window: hidden with passthrough=true and restored.
+        let click_inside = Action::new(
+            "click",
+            "",
+            Json::from_iter([("x".into(), json!(1600)), ("y".into(), json!(300))]),
+        );
+        backend.perform(&click_inside).unwrap();
+        assert_eq!(
+            *mock.hidden_calls.lock().unwrap(),
+            vec![(99, true, true), (99, false, true)]
+        );
+
+        // 3. Drag whose path passes through own window (from outside left to outside right):
+        mock.hidden_calls.lock().unwrap().clear();
+        *backend.pointer.lock().unwrap() = (1400.0, 400.0);
+        let drag_across = Action::new(
+            "drag",
+            "",
+            Json::from_iter([("x".into(), json!(1900)), ("y".into(), json!(400))]),
+        );
+        backend.perform(&drag_across).unwrap();
+        assert_eq!(
+            *mock.hidden_calls.lock().unwrap(),
+            vec![(99, true, true), (99, false, true)]
+        );
+
+        // 4. Scroll at current pointer inside own window:
+        mock.hidden_calls.lock().unwrap().clear();
+        *backend.pointer.lock().unwrap() = (1600.0, 400.0);
+        let scroll_inside = Action::new(
+            "scroll",
+            "",
+            Json::from_iter([("amount".into(), json!(3))]),
+        );
+        backend.perform(&scroll_inside).unwrap();
+        assert_eq!(
+            *mock.hidden_calls.lock().unwrap(),
+            vec![(99, true, true), (99, false, true)]
+        );
+
+        // 5. Keyboard action never hides own window.
+        mock.hidden_calls.lock().unwrap().clear();
+        let keys_action = Action::new("keys", "", Json::from_iter([("combo".into(), json!("ctrl+a"))]));
+        backend.perform(&keys_action).unwrap();
+        assert!(mock.hidden_calls.lock().unwrap().is_empty());
+
+        // 6. RAII guard restores own window even when PortalInput returns an error.
+        mock.hidden_calls.lock().unwrap().clear();
+        backend.shared.state.lock().unwrap().active_input = Some(Arc::new(FailingPointerPortal));
+        assert!(backend.perform(&click_inside).is_err());
+        assert_eq!(
+            *mock.hidden_calls.lock().unwrap(),
+            vec![(99, true, true), (99, false, true)]
+        );
+
+        // 7. UnknownMethod on SetWindowHidden degrades gracefully without failing perform() or invalidating bridge.
+        backend.shared.state.lock().unwrap().active_input = Some(Arc::new(NoopPortal));
+        *mock.fail_hidden.lock().unwrap() =
+            Some("org.freedesktop.DBus.Error.UnknownMethod: No such method 'SetWindowHidden'".into());
+        assert!(backend.perform(&click_inside).is_ok());
+        assert!(backend.shell_ext.is_available());
+    }
+
+    #[test]
+    fn toggle_window_shortcut_hides_when_visible_and_opens_and_focuses_when_hidden() {
+        let mock = Arc::new(DynamicOwnWindowExt::new("[]"));
+        let bridge = Arc::new(ShellExtBridge::with_client(
+            mock.clone(),
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            true,
+        ));
+        let backend = WaylandBackend::new_detached_with_shell_ext_and_pid(bridge, 4242);
+
+        let events: Arc<Mutex<Vec<Option<bool>>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = events.clone();
+        backend.on_toggle_window(Arc::new(move |force_show| {
+            events_cb.lock().unwrap().push(force_show);
+        }));
+
+        // 1. Window not visible on active workspace (hidden or minimized externally) -> force_show=Some(true) + focus requested.
+        backend
+            .shared
+            .on_toggle_activated(&backend.shell_ext, &backend.own_window, 4242);
+        assert_eq!(*events.lock().unwrap(), vec![Some(true)]);
+
+        // When window appears after show, OwnWindowWatcher focuses it via FocusWindow(99).
+        *mock.windows_json.lock().unwrap() = r#"[
+            {"id": 99, "title": "Kalino", "wm_class": "kalino-agent", "pid": 4242, "x": 1544, "y": 137, "width": 360, "height": 734, "focused": false, "minimized": false, "above": true}
+        ]"#
+        .to_string();
+        backend.watch_own_window();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while mock.focus_calls.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*mock.focus_calls.lock().unwrap(), vec![99]);
+
+        // 2. Window is now visible on active workspace -> toggle passes None (normal toggle -> hide).
+        events.lock().unwrap().clear();
+        backend
+            .shared
+            .on_toggle_activated(&backend.shell_ext, &backend.own_window, 4242);
+        assert_eq!(*events.lock().unwrap(), vec![None]);
+
+        // 3. Without extension, toggle passes None cleanly.
+        let detached = WaylandBackend::new_detached();
+        let detached_events: Arc<Mutex<Vec<Option<bool>>>> = Arc::new(Mutex::new(Vec::new()));
+        let detached_cb = detached_events.clone();
+        detached.on_toggle_window(Arc::new(move |force_show| {
+            detached_cb.lock().unwrap().push(force_show);
+        }));
+        detached.shared.on_toggle_activated(
+            &detached.shell_ext,
+            &detached.own_window,
+            detached.own_pid,
+        );
+        assert_eq!(*detached_events.lock().unwrap(), vec![None]);
     }
 }

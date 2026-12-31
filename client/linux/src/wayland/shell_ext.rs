@@ -28,6 +28,8 @@ pub const SHELL_EXT_PATH: &str = "/org/heykalino/Shell";
 pub const SHELL_EXT_IFACE: &str = "org.heykalino.Shell";
 /// Session D-Bus signal emitted by the companion extension when the global stop shortcut triggers.
 pub const STOP_REQUESTED_SIGNAL: &str = "StopRequested";
+/// Session D-Bus signal emitted by the companion extension when the global window toggle shortcut triggers.
+pub const TOGGLE_REQUESTED_SIGNAL: &str = "ToggleRequested";
 
 const DBUS_SERVICE: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
@@ -216,6 +218,7 @@ pub trait ShellExtClient: Send + Sync {
     fn move_window(&self, id: u32, x: i32, y: i32) -> Result<bool, String>;
     fn show_click_ring(&self, x: i32, y: i32) -> Result<bool, String>;
     fn set_active(&self, active: bool) -> Result<bool, String>;
+    fn set_window_hidden(&self, id: u32, hidden: bool, passthrough: bool) -> Result<bool, String>;
 }
 
 /// Live session D-Bus implementation using a lazily-opened `zbus::blocking::Connection`.
@@ -367,6 +370,20 @@ impl ShellExtClient for DbusShellExtClient {
             }
         }
     }
+
+    fn set_window_hidden(&self, id: u32, hidden: bool, passthrough: bool) -> Result<bool, String> {
+        let conn = self.connection()?;
+        let proxy = self.shell_proxy(&conn)?;
+        match proxy.call("SetWindowHidden", &(id, hidden, passthrough)) {
+            Ok(ok) => Ok(ok),
+            Err(e) => {
+                if matches!(e, zbus::Error::InputOutput(_)) {
+                    self.reset_connection();
+                }
+                Err(e.to_string())
+            }
+        }
+    }
 }
 
 /// No-op client that always reports the companion extension as absent (used by detached tests).
@@ -397,6 +414,9 @@ impl ShellExtClient for UnavailableClient {
         Err("companion extension unavailable".to_string())
     }
     fn set_active(&self, _active: bool) -> Result<bool, String> {
+        Err("companion extension unavailable".to_string())
+    }
+    fn set_window_hidden(&self, _id: u32, _hidden: bool, _passthrough: bool) -> Result<bool, String> {
         Err("companion extension unavailable".to_string())
     }
 }
@@ -620,6 +640,22 @@ impl ShellExtBridge {
         }
     }
 
+    /// Best-effort focus and raise of a window by its MetaWindow ID (also unminimizes if needed).
+    pub fn focus_window(&self, id: u32) -> bool {
+        if !self.is_available() {
+            return false;
+        }
+        match self.client.focus_window(id) {
+            Ok(ok) => ok,
+            Err(e) => {
+                if !is_unknown_method_error(&e) {
+                    self.mark_unavailable();
+                }
+                false
+            }
+        }
+    }
+
     /// Best-effort signal to the GNOME Shell companion extension that an agent run is active
     /// (`true`, enabling dynamic single-key `Esc` capture) or idle (`false`, releasing it).
     ///
@@ -631,6 +667,28 @@ impl ShellExtBridge {
             return false;
         }
         match self.client.set_active(active) {
+            Ok(ok) => ok,
+            Err(e) => {
+                if !is_unknown_method_error(&e) {
+                    self.mark_unavailable();
+                }
+                false
+            }
+        }
+    }
+
+    /// Best-effort temporary hide/restore of a window via `org.heykalino.Shell::SetWindowHidden`.
+    ///
+    /// - `passthrough = false`: hides the compositor actor during screenshot capture.
+    /// - `passthrough = true`: also enables pointer passthrough during overlapping pointer actions.
+    ///
+    /// If an older version of the companion extension is installed without `SetWindowHidden`
+    /// (`UnknownMethod`), returns `false` without invalidating the availability cache.
+    pub fn set_window_hidden(&self, id: u32, hidden: bool, passthrough: bool) -> bool {
+        if !self.is_available() {
+            return false;
+        }
+        match self.client.set_window_hidden(id, hidden, passthrough) {
             Ok(ok) => ok,
             Err(e) => {
                 if !is_unknown_method_error(&e) {
@@ -659,6 +717,7 @@ impl Default for ShellExtBridge {
 /// Subscribing by well-known `sender` succeeds even when the companion extension is not yet
 /// installed or enabled, and automatically receives signals if the extension is enabled or
 /// restarted after `kalino-agent` starts.
+#[allow(dead_code)]
 pub fn stop_requested_match_rule() -> Result<MatchRule<'static>, zbus::Error> {
     let rule = MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
@@ -666,6 +725,32 @@ pub fn stop_requested_match_rule() -> Result<MatchRule<'static>, zbus::Error> {
         .path(SHELL_EXT_PATH)?
         .interface(SHELL_EXT_IFACE)?
         .member(STOP_REQUESTED_SIGNAL)?
+        .build();
+    Ok(rule)
+}
+
+/// Build the D-Bus signal match rule for `org.heykalino.Shell::ToggleRequested` at
+/// `/org/heykalino/Shell`.
+#[allow(dead_code)]
+pub fn toggle_requested_match_rule() -> Result<MatchRule<'static>, zbus::Error> {
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(SHELL_EXT_BUS)?
+        .path(SHELL_EXT_PATH)?
+        .interface(SHELL_EXT_IFACE)?
+        .member(TOGGLE_REQUESTED_SIGNAL)?
+        .build();
+    Ok(rule)
+}
+
+/// Build the D-Bus signal match rule covering all signals on `org.heykalino.Shell`
+/// at `/org/heykalino/Shell` (`StopRequested`, `ToggleRequested`).
+pub fn shell_ext_signals_match_rule() -> Result<MatchRule<'static>, zbus::Error> {
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(SHELL_EXT_BUS)?
+        .path(SHELL_EXT_PATH)?
+        .interface(SHELL_EXT_IFACE)?
         .build();
     Ok(rule)
 }
@@ -682,7 +767,20 @@ pub fn is_stop_requested_signal(
         && member == Some(STOP_REQUESTED_SIGNAL)
 }
 
-/// Handle to the background session D-Bus listener for `org.heykalino.Shell::StopRequested`.
+/// Check whether a received D-Bus signal header matches `org.heykalino.Shell::ToggleRequested`
+/// on `/org/heykalino/Shell`.
+pub fn is_toggle_requested_signal(
+    path: Option<&str>,
+    interface: Option<&str>,
+    member: Option<&str>,
+) -> bool {
+    path == Some(SHELL_EXT_PATH)
+        && interface == Some(SHELL_EXT_IFACE)
+        && member == Some(TOGGLE_REQUESTED_SIGNAL)
+}
+
+/// Handle to the background session D-Bus listener for `org.heykalino.Shell` signals
+/// (`StopRequested` and `ToggleRequested`).
 ///
 /// Dropping or closing the handle suppresses any further callback invocations cleanly.
 pub struct ShellExtStopHandle {
@@ -692,18 +790,29 @@ pub struct ShellExtStopHandle {
 impl ShellExtStopHandle {
     /// Start listening for `org.heykalino.Shell::StopRequested` on the session D-Bus in a
     /// non-blocking background thread. Returns immediately.
+    #[allow(dead_code)]
     pub fn start(on_stop_requested: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self::start_with_toggle(on_stop_requested, Arc::new(|| {}))
+    }
+
+    /// Start listening for both `org.heykalino.Shell::StopRequested` and
+    /// `org.heykalino.Shell::ToggleRequested` on the session D-Bus in a single non-blocking
+    /// background thread. Returns immediately.
+    pub fn start_with_toggle(
+        on_stop_requested: Arc<dyn Fn() + Send + Sync>,
+        on_toggle_requested: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
         let stopped = Arc::new(AtomicBool::new(false));
         let thread_stopped = stopped.clone();
         let _ = std::thread::Builder::new()
-            .name("kalino-shell-ext-stop".into())
+            .name("kalino-shell-ext-signals".into())
             .spawn(move || {
-                run_stop_signal_listener(thread_stopped, on_stop_requested);
+                run_shell_signal_listener(thread_stopped, on_stop_requested, on_toggle_requested);
             });
         Self { stopped }
     }
 
-    /// Mark the listener stopped so no further `StopRequested` callbacks are dispatched.
+    /// Mark the listener stopped so no further callbacks are dispatched.
     pub fn close(&self) {
         self.stopped.store(true, Ordering::SeqCst);
     }
@@ -715,9 +824,10 @@ impl Drop for ShellExtStopHandle {
     }
 }
 
-fn run_stop_signal_listener(
+fn run_shell_signal_listener(
     stopped: Arc<AtomicBool>,
     on_stop_requested: Arc<dyn Fn() + Send + Sync>,
+    on_toggle_requested: Arc<dyn Fn() + Send + Sync>,
 ) {
     if stopped.load(Ordering::SeqCst) {
         return;
@@ -727,7 +837,7 @@ fn run_stop_signal_listener(
         return;
     };
 
-    let Ok(rule) = stop_requested_match_rule() else {
+    let Ok(rule) = shell_ext_signals_match_rule() else {
         return;
     };
 
@@ -748,6 +858,8 @@ fn run_stop_signal_listener(
         let member = hdr.member().map(|m| m.as_str());
         if is_stop_requested_signal(path, iface, member) {
             on_stop_requested();
+        } else if is_toggle_requested_signal(path, iface, member) {
+            on_toggle_requested();
         }
     }
 }
@@ -774,12 +886,16 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    /// Serializes live session D-Bus tests that claim the shared `org.heykalino.Shell` bus name.
+    static DBUS_BUS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     struct MockShellExtClient {
         owned: AtomicBool,
         fail_list: AtomicBool,
         fail_focus: AtomicBool,
         fail_ring: AtomicBool,
         fail_set_active: Mutex<Option<String>>,
+        fail_set_window_hidden: Mutex<Option<String>>,
         fail_get_work_area: Mutex<Option<String>>,
         fail_move_window: Mutex<Option<String>>,
         work_area: Mutex<(i32, i32, i32, i32)>,
@@ -790,6 +906,7 @@ mod tests {
         move_calls: Mutex<Vec<(u32, i32, i32)>>,
         ring_calls: Mutex<Vec<(i32, i32)>>,
         active_calls: Mutex<Vec<bool>>,
+        hidden_calls: Mutex<Vec<(u32, bool, bool)>>,
     }
 
     impl MockShellExtClient {
@@ -800,6 +917,7 @@ mod tests {
                 fail_focus: AtomicBool::new(false),
                 fail_ring: AtomicBool::new(false),
                 fail_set_active: Mutex::new(None),
+                fail_set_window_hidden: Mutex::new(None),
                 fail_get_work_area: Mutex::new(None),
                 fail_move_window: Mutex::new(None),
                 work_area: Mutex::new((0, 32, 1920, 1048)),
@@ -810,6 +928,7 @@ mod tests {
                 move_calls: Mutex::new(Vec::new()),
                 ring_calls: Mutex::new(Vec::new()),
                 active_calls: Mutex::new(Vec::new()),
+                hidden_calls: Mutex::new(Vec::new()),
             }
         }
 
@@ -874,6 +993,14 @@ mod tests {
                 return Err(err);
             }
             self.active_calls.lock().unwrap().push(active);
+            Ok(true)
+        }
+
+        fn set_window_hidden(&self, id: u32, hidden: bool, passthrough: bool) -> Result<bool, String> {
+            if let Some(err) = self.fail_set_window_hidden.lock().unwrap().clone() {
+                return Err(err);
+            }
+            self.hidden_calls.lock().unwrap().push((id, hidden, passthrough));
             Ok(true)
         }
     }
@@ -1111,6 +1238,7 @@ mod tests {
 
     #[test]
     fn stop_handle_receives_signal_across_late_start_and_restart_when_session_bus_present() {
+        let _bus_guard = DBUS_BUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // Only run the live D-Bus assertion when a session bus is available (e.g. dbus-run-session).
         let Ok(probe_conn) = Connection::session() else {
             return;
@@ -1242,6 +1370,7 @@ mod tests {
 
     #[test]
     fn dbus_set_active_roundtrip_when_session_bus_present() {
+        let _bus_guard = DBUS_BUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(probe_conn) = Connection::session() else {
             return;
         };
@@ -1290,5 +1419,114 @@ mod tests {
         assert_eq!(bridge.get_work_area(42), Some((0, 32, 1920, 1048)));
         assert!(bridge.move_window(42, 1544, 137));
         assert_eq!(*moves.lock().unwrap(), vec![(42, 1544, 137)]);
+    }
+
+    #[test]
+    fn set_window_hidden_forwards_and_preserves_bridge_on_unknown_method() {
+        let client = Arc::new(MockShellExtClient::available("[]"));
+        let bridge = ShellExtBridge::with_client(
+            client.clone(),
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            true,
+        );
+
+        assert!(bridge.set_window_hidden(99, true, false));
+        assert!(bridge.set_window_hidden(99, false, false));
+        assert!(bridge.set_window_hidden(99, true, true));
+        assert_eq!(
+            *client.hidden_calls.lock().unwrap(),
+            vec![(99, true, false), (99, false, false), (99, true, true)]
+        );
+
+        // Older extension without SetWindowHidden returns UnknownMethod: bridge stays available.
+        *client.fail_set_window_hidden.lock().unwrap() =
+            Some("org.freedesktop.DBus.Error.UnknownMethod: No such method 'SetWindowHidden'".into());
+        assert!(!bridge.set_window_hidden(99, true, false));
+        assert!(bridge.is_available());
+
+        // Real transport/service error invalidates availability cache.
+        *client.fail_set_window_hidden.lock().unwrap() =
+            Some("org.freedesktop.DBus.Error.ServiceUnknown".into());
+        assert!(!bridge.set_window_hidden(99, true, false));
+        assert!(!bridge.is_available());
+    }
+
+    #[test]
+    fn toggle_requested_match_rule_and_signal_matching() {
+        let rule = toggle_requested_match_rule().expect("toggle match rule should build");
+        assert!(rule.to_string().contains("member='ToggleRequested'"));
+        assert!(is_toggle_requested_signal(
+            Some(SHELL_EXT_PATH),
+            Some(SHELL_EXT_IFACE),
+            Some(TOGGLE_REQUESTED_SIGNAL),
+        ));
+        assert!(!is_toggle_requested_signal(
+            Some(SHELL_EXT_PATH),
+            Some(SHELL_EXT_IFACE),
+            Some(STOP_REQUESTED_SIGNAL),
+        ));
+
+        let combined = shell_ext_signals_match_rule().expect("combined rule should build");
+        assert!(combined.to_string().contains("sender='org.heykalino.Shell'"));
+        assert!(combined.to_string().contains("interface='org.heykalino.Shell'"));
+        assert!(!combined.to_string().contains("member="));
+    }
+
+    #[test]
+    fn signal_handle_dispatches_both_stop_and_toggle_when_session_bus_present() {
+        let _bus_guard = DBUS_BUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(probe_conn) = Connection::session() else {
+            return;
+        };
+        drop(probe_conn);
+
+        let stops = Arc::new(AtomicUsize::new(0));
+        let toggles = Arc::new(AtomicUsize::new(0));
+        let stops_cb = stops.clone();
+        let toggles_cb = toggles.clone();
+
+        let handle = ShellExtStopHandle::start_with_toggle(
+            Arc::new(move || {
+                stops_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+            Arc::new(move || {
+                toggles_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        std::thread::sleep(Duration::from_millis(100));
+
+        let ext_conn = Connection::session().expect("extension session conn");
+        ext_conn
+            .request_name(SHELL_EXT_BUS)
+            .expect("request_name org.heykalino.Shell");
+        ext_conn
+            .emit_signal(
+                None::<&str>,
+                SHELL_EXT_PATH,
+                SHELL_EXT_IFACE,
+                TOGGLE_REQUESTED_SIGNAL,
+                &(),
+            )
+            .expect("emit ToggleRequested");
+        ext_conn
+            .emit_signal(
+                None::<&str>,
+                SHELL_EXT_PATH,
+                SHELL_EXT_IFACE,
+                STOP_REQUESTED_SIGNAL,
+                &(),
+            )
+            .expect("emit StopRequested");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (toggles.load(Ordering::SeqCst) < 1 || stops.load(Ordering::SeqCst) < 1)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(toggles.load(Ordering::SeqCst), 1);
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        handle.close();
     }
 }
