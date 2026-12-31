@@ -18,18 +18,21 @@ use kalino_agent_core::{
     agent::Agent,
     frame::{shrink, Frame},
     rest::Redraws,
+    window::Layout,
     wire::{monotonic, unable, Error},
 };
 use pipewire::{FrameCache, PipeWireCapture};
 use portal::{DbusPortalInput, PortalError, PortalInput};
 use serde_json::Value;
-use shell_ext::{ShellExtBridge, ShellExtStopHandle};
+use shell_ext::{ShellExtBridge, ShellExtStopHandle, ShellWindow};
 use shortcuts::GlobalShortcutsHandle;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 use zbus::blocking::Connection;
 use zbus::zvariant::OwnedObjectPath;
@@ -54,6 +57,237 @@ pub(crate) const DOUBLE_ESC_GRACE: Duration = Duration::from_millis(550);
 /// Brief settle delay after a self-injected `Escape` keystroke so Mutter processes the
 /// virtual key event before dynamic bare-`Esc` capture is re-enabled.
 const SELF_ESC_SETTLE: Duration = Duration::from_millis(30);
+
+/// Maximum duration to poll `org.heykalino.Shell.ListWindows` for Kalino's own window
+/// after a `show` command (matching `X11Backend::watch_own_window`).
+const OWN_WINDOW_WATCH_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Poll interval while waiting for Kalino's own window to appear in Mutter.
+const OWN_WINDOW_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+fn is_kalino_wm_class(wm_class: &str) -> bool {
+    let c = wm_class.trim();
+    c.eq_ignore_ascii_case("kalino")
+        || c.eq_ignore_ascii_case("kalino-agent")
+        || c.eq_ignore_ascii_case("org.heykalino.kalino")
+}
+
+fn window_area(w: &ShellWindow) -> i64 {
+    i64::from(w.width.max(0)) * i64::from(w.height.max(0))
+}
+
+/// Locate Kalino's own floating window from `org.heykalino.Shell.ListWindows` output.
+///
+/// Matches primarily by `own_pid` (since `libkalino_window.so` runs in-process with
+/// `kalino-agent`), preferring exact title `"Kalino"` and breaking ties by largest area
+/// (ignoring small popups/tooltips). When no window matches `own_pid`, falls back only
+/// to windows with unknown PID (`pid == 0`) that carry Kalino's `wm_class` or empty
+/// `wm_class` with title `"Kalino"` — never matching another process's non-zero PID.
+pub(crate) fn find_own_window(windows: &[ShellWindow], own_pid: u32) -> Option<&ShellWindow> {
+    if own_pid != 0 {
+        let by_pid = windows
+            .iter()
+            .filter(|w| w.pid == own_pid)
+            .max_by_key(|w| (w.title.eq_ignore_ascii_case("kalino"), window_area(w)));
+        if by_pid.is_some() {
+            return by_pid;
+        }
+    }
+
+    windows
+        .iter()
+        .filter(|w| {
+            w.pid == 0
+                && (is_kalino_wm_class(&w.wm_class)
+                    || (w.wm_class.is_empty() && w.title.eq_ignore_ascii_case("kalino")))
+        })
+        .max_by_key(|w| (w.title.eq_ignore_ascii_case("kalino"), window_area(w)))
+}
+
+/// Compute global logical `(x, y)` coordinates for Kalino's own window in `layout`
+/// inside the monitor `work_area = (ax, ay, aw, ah)`, matching `window::placed` while
+/// clamping cleanly to the work area bounds.
+pub(crate) fn compute_window_position(
+    layout: Layout,
+    (ax, ay, aw, ah): (i32, i32, i32, i32),
+    (win_w, win_h): (i32, i32),
+) -> (i32, i32) {
+    let (_, py, pw, ph) = kalino_agent_core::window::placed(
+        layout,
+        (f64::from(ax), f64::from(ay), f64::from(aw), f64::from(ah)),
+    );
+    let w = if win_w > 0 { win_w } else { pw.round() as i32 };
+    let h = if win_h > 0 { win_h } else { ph.round() as i32 };
+    match layout {
+        Layout::Panel => {
+            let target_x = ax
+                .saturating_add(aw)
+                .saturating_sub(w)
+                .saturating_sub(16)
+                .max(ax);
+            let max_y = ay.saturating_add(ah.saturating_sub(h).max(0));
+            let target_y = (py.round() as i32).clamp(ay, max_y);
+            (target_x, target_y)
+        }
+        Layout::Window => {
+            let target_x = ax.saturating_add((aw.saturating_sub(w) / 2).max(0));
+            let target_y = ay.saturating_add((ah.saturating_sub(h) / 2).max(0));
+            (target_x, target_y)
+        }
+    }
+}
+
+struct OwnWindowWatchState {
+    in_flight: bool,
+    epoch: u64,
+    desired_layout: Layout,
+    deadline: Instant,
+    last_positioned: Option<(u32, Layout)>,
+    stopped: bool,
+}
+
+/// Deduplicated background watcher that waits for Kalino's own window to appear in
+/// GNOME Shell after `show`, then applies always-on-top (`SetAbove`) and panel/window
+/// placement (`GetWorkArea` + `MoveWindow`) via `org.heykalino.Shell`.
+struct OwnWindowWatcher {
+    state: Mutex<OwnWindowWatchState>,
+    shell_ext: Arc<ShellExtBridge>,
+    cache: Arc<FrameCache>,
+    own_pid: u32,
+    watch_timeout: Duration,
+    poll_interval: Duration,
+    #[cfg(test)]
+    spawns: AtomicUsize,
+}
+
+impl OwnWindowWatcher {
+    fn new(
+        shell_ext: Arc<ShellExtBridge>,
+        cache: Arc<FrameCache>,
+        own_pid: u32,
+        watch_timeout: Duration,
+        poll_interval: Duration,
+    ) -> Self {
+        Self {
+            state: Mutex::new(OwnWindowWatchState {
+                in_flight: false,
+                epoch: 0,
+                desired_layout: Layout::Panel,
+                deadline: Instant::now(),
+                last_positioned: None,
+                stopped: false,
+            }),
+            shell_ext,
+            cache,
+            own_pid,
+            watch_timeout,
+            poll_interval,
+            #[cfg(test)]
+            spawns: AtomicUsize::new(0),
+        }
+    }
+
+    fn request(self: &Arc<Self>, layout: Layout) {
+        let should_spawn = {
+            let mut s = self.state.lock().unwrap();
+            if s.stopped {
+                return;
+            }
+            s.desired_layout = layout;
+            s.deadline = Instant::now() + self.watch_timeout;
+            s.epoch = s.epoch.wrapping_add(1);
+            if s.in_flight {
+                false
+            } else {
+                s.in_flight = true;
+                true
+            }
+        };
+
+        if !should_spawn {
+            return;
+        }
+
+        #[cfg(test)]
+        self.spawns.fetch_add(1, Ordering::SeqCst);
+
+        let me = self.clone();
+        if std::thread::Builder::new()
+            .name("kalino-own-window".into())
+            .spawn(move || me.run_loop())
+            .is_err()
+        {
+            let mut s = self.state.lock().unwrap();
+            s.in_flight = false;
+        }
+    }
+
+    fn stop(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.stopped = true;
+        s.epoch = s.epoch.wrapping_add(1);
+    }
+
+    fn run_loop(&self) {
+        loop {
+            let (epoch, layout, last_positioned) = {
+                let mut s = self.state.lock().unwrap();
+                if s.stopped || Instant::now() >= s.deadline {
+                    s.in_flight = false;
+                    return;
+                }
+                (s.epoch, s.desired_layout, s.last_positioned)
+            };
+
+            if !self.shell_ext.is_available() {
+                let mut s = self.state.lock().unwrap();
+                if s.epoch == epoch || s.stopped {
+                    s.in_flight = false;
+                    return;
+                }
+                continue;
+            }
+
+            if let Some(windows) = self.shell_ext.list_windows_parsed() {
+                if let Some(win) = find_own_window(&windows, self.own_pid) {
+                    let want_above = layout == Layout::Panel;
+                    let needs_reposition = last_positioned != Some((win.id, layout));
+
+                    if win.above != want_above || needs_reposition {
+                        let _ = self.shell_ext.set_above(win.id, want_above);
+                    }
+
+                    if needs_reposition {
+                        let work_area = self.shell_ext.get_work_area(win.id).or_else(|| {
+                            let (sw, sh, _) = self.cache.screen_size();
+                            if sw > 0.0 && sh > 0.0 {
+                                let (ox, oy) = self.cache.screen_origin();
+                                Some((ox, oy, sw.round() as i32, sh.round() as i32))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(area) = work_area {
+                            let (tx, ty) =
+                                compute_window_position(layout, area, (win.width, win.height));
+                            let _ = self.shell_ext.move_window(win.id, tx, ty);
+                        }
+                    }
+
+                    let mut s = self.state.lock().unwrap();
+                    s.last_positioned = Some((win.id, layout));
+                    if s.epoch == epoch || s.stopped {
+                        s.in_flight = false;
+                        return;
+                    }
+                    continue;
+                }
+            }
+
+            std::thread::sleep(self.poll_interval);
+        }
+    }
+}
 
 struct EscCaptureState {
     run_active: bool,
@@ -436,6 +670,7 @@ pub struct WaylandBackend {
     shortcuts: Mutex<Option<GlobalShortcutsHandle>>,
     shell_ext_stop: Mutex<Option<ShellExtStopHandle>>,
     shell_ext: Arc<ShellExtBridge>,
+    own_window: Arc<OwnWindowWatcher>,
     auto_auth: bool,
 }
 
@@ -449,12 +684,21 @@ impl WaylandBackend {
             DOUBLE_ESC_GRACE,
             SELF_ESC_SETTLE,
         ));
+        let shared = Arc::new(Shared::new(None, esc_capture));
+        let own_window = Arc::new(OwnWindowWatcher::new(
+            shell_ext.clone(),
+            shared.cache.clone(),
+            std::process::id(),
+            OWN_WINDOW_WATCH_TIMEOUT,
+            OWN_WINDOW_POLL_INTERVAL,
+        ));
         let backend = Self {
-            shared: Arc::new(Shared::new(None, esc_capture)),
+            shared,
             pointer: Mutex::new((0.0, 0.0)),
             shortcuts: Mutex::new(None),
             shell_ext_stop: Mutex::new(None),
             shell_ext,
+            own_window,
             auto_auth: true,
         };
         backend.trigger_auth();
@@ -470,12 +714,21 @@ impl WaylandBackend {
             Duration::from_millis(80),
             Duration::ZERO,
         ));
+        let shared = Arc::new(Shared::new(None, esc_capture));
+        let own_window = Arc::new(OwnWindowWatcher::new(
+            shell_ext.clone(),
+            shared.cache.clone(),
+            std::process::id(),
+            Duration::from_millis(300),
+            Duration::from_millis(5),
+        ));
         Self {
-            shared: Arc::new(Shared::new(None, esc_capture)),
+            shared,
             pointer: Mutex::new((0.0, 0.0)),
             shortcuts: Mutex::new(None),
             shell_ext_stop: Mutex::new(None),
             shell_ext,
+            own_window,
             auto_auth: false,
         }
     }
@@ -489,12 +742,21 @@ impl WaylandBackend {
             Duration::from_millis(80),
             Duration::ZERO,
         ));
+        let shared = Arc::new(Shared::new(Some(token_path), esc_capture));
+        let own_window = Arc::new(OwnWindowWatcher::new(
+            shell_ext.clone(),
+            shared.cache.clone(),
+            std::process::id(),
+            Duration::from_millis(300),
+            Duration::from_millis(5),
+        ));
         Self {
-            shared: Arc::new(Shared::new(Some(token_path), esc_capture)),
+            shared,
             pointer: Mutex::new((0.0, 0.0)),
             shortcuts: Mutex::new(None),
             shell_ext_stop: Mutex::new(None),
             shell_ext,
+            own_window,
             auto_auth: false,
         }
     }
@@ -502,17 +764,35 @@ impl WaylandBackend {
     /// Construct a detached backend with a custom `ShellExtBridge` for headless unit tests.
     #[cfg(test)]
     pub(crate) fn new_detached_with_shell_ext(shell_ext: Arc<ShellExtBridge>) -> Self {
+        Self::new_detached_with_shell_ext_and_pid(shell_ext, std::process::id())
+    }
+
+    /// Construct a detached backend with a custom `ShellExtBridge` and synthetic PID for tests.
+    #[cfg(test)]
+    pub(crate) fn new_detached_with_shell_ext_and_pid(
+        shell_ext: Arc<ShellExtBridge>,
+        own_pid: u32,
+    ) -> Self {
         let esc_capture = Arc::new(EscCapture::new(
             shell_ext.clone(),
             Duration::from_millis(80),
             Duration::ZERO,
         ));
+        let shared = Arc::new(Shared::new(None, esc_capture));
+        let own_window = Arc::new(OwnWindowWatcher::new(
+            shell_ext.clone(),
+            shared.cache.clone(),
+            own_pid,
+            Duration::from_millis(500),
+            Duration::from_millis(5),
+        ));
         Self {
-            shared: Arc::new(Shared::new(None, esc_capture)),
+            shared,
             pointer: Mutex::new((0.0, 0.0)),
             shortcuts: Mutex::new(None),
             shell_ext_stop: Mutex::new(None),
             shell_ext,
+            own_window,
             auto_auth: false,
         }
     }
@@ -715,6 +995,14 @@ impl Backend for WaylandBackend {
         self.shared.esc_capture.set_run_active(active);
     }
 
+    fn watch_own_window(&self) {
+        self.own_window.request(Layout::Panel);
+    }
+
+    fn watch_own_window_for_layout(&self, layout: Layout) {
+        self.own_window.request(layout);
+    }
+
     fn redraws(&self) -> Option<Arc<Redraws>> {
         Some(self.shared.cache.redraws.clone())
     }
@@ -804,6 +1092,7 @@ impl Backend for WaylandBackend {
 
 impl Drop for WaylandBackend {
     fn drop(&mut self) {
+        self.own_window.stop();
         self.shared.esc_capture.release_immediate();
         if let Some(shortcuts) = self.shortcuts.lock().unwrap().take() {
             shortcuts.close();
@@ -1173,6 +1462,12 @@ mod tests {
         fn set_above(&self, _id: u32, _above: bool) -> Result<bool, String> {
             Ok(true)
         }
+        fn get_work_area(&self, _id: u32) -> Result<(i32, i32, i32, i32), String> {
+            Ok((0, 32, 1920, 1048))
+        }
+        fn move_window(&self, _id: u32, _x: i32, _y: i32) -> Result<bool, String> {
+            Ok(true)
+        }
         fn show_click_ring(&self, x: i32, y: i32) -> Result<bool, String> {
             if self.fail_ring.load(Ordering::SeqCst) {
                 return Err("ring error".to_string());
@@ -1351,5 +1646,258 @@ mod tests {
         assert_eq!(*mock.active_calls.lock().unwrap(), vec![true]);
         drop(backend);
         assert_eq!(*mock.active_calls.lock().unwrap(), vec![true, false]);
+    }
+
+    fn make_shell_window(
+        id: u32,
+        title: &str,
+        wm_class: &str,
+        pid: u32,
+        width: i32,
+        height: i32,
+        above: bool,
+    ) -> ShellWindow {
+        ShellWindow {
+            id,
+            title: title.to_string(),
+            wm_class: wm_class.to_string(),
+            pid,
+            x: 0,
+            y: 0,
+            width,
+            height,
+            focused: false,
+            minimized: false,
+            above,
+        }
+    }
+
+    #[test]
+    fn find_own_window_matches_pid_prefers_title_and_area_and_handles_pid_zero_fallback() {
+        // 1. Primary PID match prefers "Kalino" title and largest area, ignoring other PIDs.
+        let wins = vec![
+            make_shell_window(1, "Kalino", "firefox", 9999, 1920, 1080, false),
+            make_shell_window(2, "Tooltip", "kalino-agent", 4242, 120, 40, false),
+            make_shell_window(3, "Kalino", "kalino-agent", 4242, 360, 700, false),
+            make_shell_window(4, "Kalino", "kalino-agent", 4242, 200, 100, false),
+        ];
+        let found = find_own_window(&wins, 4242).expect("should find own PID window");
+        assert_eq!(found.id, 3);
+
+        // 2. When no window has own_pid, never match another process's non-zero PID even if titled "Kalino".
+        let other_only = vec![
+            make_shell_window(10, "Kalino", "firefox", 9999, 1920, 1080, false),
+            make_shell_window(11, "Kalino", "kalino-agent", 8888, 360, 700, false),
+        ];
+        assert!(find_own_window(&other_only, 4242).is_none());
+
+        // 3. Fallback when compositor reports pid == 0: matches Kalino wm_class or empty wm_class + "Kalino" title.
+        let pid_zero = vec![
+            make_shell_window(20, "Kalino", "firefox", 0, 1920, 1080, false),
+            make_shell_window(21, "Kalino", "kalino-agent", 0, 360, 700, false),
+        ];
+        assert_eq!(find_own_window(&pid_zero, 4242).map(|w| w.id), Some(21));
+
+        let empty_class = vec![make_shell_window(22, "Kalino", "", 0, 360, 700, false)];
+        assert_eq!(find_own_window(&empty_class, 4242).map(|w| w.id), Some(22));
+    }
+
+    #[test]
+    fn compute_window_position_docks_panel_and_centers_window_across_monitors() {
+        // Primary monitor with 32px GNOME top bar.
+        assert_eq!(
+            compute_window_position(Layout::Panel, (0, 32, 1920, 1048), (360, 734)),
+            (1544, 137)
+        );
+        assert_eq!(
+            compute_window_position(Layout::Window, (0, 32, 1920, 1048), (820, 720)),
+            (550, 196)
+        );
+
+        // Secondary monitor to the right (positive origin).
+        assert_eq!(
+            compute_window_position(Layout::Panel, (1920, 0, 1920, 1080), (360, 756)),
+            (3464, 108)
+        );
+
+        // Left-of-primary monitor (negative origin).
+        assert_eq!(
+            compute_window_position(Layout::Panel, (-1920, 0, 1920, 1080), (360, 756)),
+            (-376, 108)
+        );
+
+        // Tiny monitor clamps cleanly to work area origin.
+        assert_eq!(
+            compute_window_position(Layout::Panel, (0, 24, 320, 480), (360, 500)),
+            (0, 24)
+        );
+    }
+
+    struct DynamicOwnWindowExt {
+        owned: AtomicBool,
+        windows_json: Mutex<String>,
+        work_area: Mutex<Result<(i32, i32, i32, i32), String>>,
+        above_calls: Mutex<Vec<(u32, bool)>>,
+        move_calls: Mutex<Vec<(u32, i32, i32)>>,
+        list_calls: AtomicUsize,
+    }
+
+    impl DynamicOwnWindowExt {
+        fn new(windows_json: &str) -> Self {
+            Self {
+                owned: AtomicBool::new(true),
+                windows_json: Mutex::new(windows_json.to_string()),
+                work_area: Mutex::new(Ok((0, 32, 1920, 1048))),
+                above_calls: Mutex::new(Vec::new()),
+                move_calls: Mutex::new(Vec::new()),
+                list_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl shell_ext::ShellExtClient for DynamicOwnWindowExt {
+        fn name_has_owner(&self) -> Result<bool, String> {
+            Ok(self.owned.load(Ordering::SeqCst))
+        }
+        fn list_windows(&self) -> Result<String, String> {
+            self.list_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.windows_json.lock().unwrap().clone())
+        }
+        fn focus_window(&self, _id: u32) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn set_above(&self, id: u32, above: bool) -> Result<bool, String> {
+            self.above_calls.lock().unwrap().push((id, above));
+            Ok(true)
+        }
+        fn get_work_area(&self, _id: u32) -> Result<(i32, i32, i32, i32), String> {
+            self.work_area.lock().unwrap().clone()
+        }
+        fn move_window(&self, id: u32, x: i32, y: i32) -> Result<bool, String> {
+            self.move_calls.lock().unwrap().push((id, x, y));
+            Ok(true)
+        }
+        fn show_click_ring(&self, _x: i32, _y: i32) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn set_active(&self, _active: bool) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn watch_own_window_deduplicates_threads_sets_above_and_positions_across_layouts() {
+        let mock = Arc::new(DynamicOwnWindowExt::new("[]"));
+        let bridge = Arc::new(ShellExtBridge::with_client(
+            mock.clone(),
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            true,
+        ));
+        let backend = WaylandBackend::new_detached_with_shell_ext_and_pid(bridge, 4242);
+
+        // Burst of repeated show calls while the window has not yet appeared must spawn only 1 thread.
+        for _ in 0..10 {
+            backend.watch_own_window();
+        }
+        assert_eq!(backend.own_window.spawns.load(Ordering::SeqCst), 1);
+
+        // Window appears after a brief delay.
+        std::thread::sleep(Duration::from_millis(20));
+        *mock.windows_json.lock().unwrap() = r#"[
+            {"id": 99, "title": "Kalino", "wm_class": "kalino-agent", "pid": 4242, "x": 100, "y": 100, "width": 360, "height": 734, "focused": true, "minimized": false, "above": false}
+        ]"#
+        .to_string();
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while mock.move_calls.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*mock.above_calls.lock().unwrap(), vec![(99, true)]);
+        assert_eq!(*mock.move_calls.lock().unwrap(), vec![(99, 1544, 137)]);
+
+        // Wait for the watcher thread to finish cleanly.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while backend.own_window.state.lock().unwrap().in_flight && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Repeated show for the same visible (id=99, Panel) with above=true must NOT yank its position.
+        *mock.windows_json.lock().unwrap() = r#"[
+            {"id": 99, "title": "Kalino", "wm_class": "kalino-agent", "pid": 4242, "x": 400, "y": 200, "width": 360, "height": 734, "focused": true, "minimized": false, "above": true}
+        ]"#
+        .to_string();
+        backend.watch_own_window_for_layout(Layout::Panel);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while backend.own_window.state.lock().unwrap().in_flight && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(mock.above_calls.lock().unwrap().len(), 1);
+        assert_eq!(mock.move_calls.lock().unwrap().len(), 1);
+
+        // Switching to Layout::Window clears always-on-top and centers the window.
+        *mock.windows_json.lock().unwrap() = r#"[
+            {"id": 99, "title": "Kalino", "wm_class": "kalino-agent", "pid": 4242, "x": 400, "y": 200, "width": 820, "height": 720, "focused": true, "minimized": false, "above": true}
+        ]"#
+        .to_string();
+        backend.watch_own_window_for_layout(Layout::Window);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while mock.move_calls.lock().unwrap().len() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*mock.above_calls.lock().unwrap(), vec![(99, true), (99, false)]);
+        assert_eq!(
+            *mock.move_calls.lock().unwrap(),
+            vec![(99, 1544, 137), (99, 550, 196)]
+        );
+    }
+
+    #[test]
+    fn watch_own_window_degrades_gracefully_without_extension_and_falls_back_to_screen_size() {
+        // 1. Absent extension exits immediately without polling ListWindows.
+        let absent = Arc::new(DynamicOwnWindowExt::new("[]"));
+        absent.owned.store(false, Ordering::SeqCst);
+        let absent_bridge = Arc::new(ShellExtBridge::with_client(
+            absent.clone(),
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            true,
+        ));
+        let backend_absent =
+            WaylandBackend::new_detached_with_shell_ext_and_pid(absent_bridge, 4242);
+        backend_absent.watch_own_window();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while backend_absent.own_window.state.lock().unwrap().in_flight
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!backend_absent.own_window.state.lock().unwrap().in_flight);
+        assert_eq!(absent.list_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Older extension lacking GetWorkArea falls back to FrameCache screen_origin + screen_size.
+        let older = Arc::new(DynamicOwnWindowExt::new(
+            r#"[{"id": 55, "title": "Kalino", "wm_class": "kalino-agent", "pid": 4242, "x": 0, "y": 0, "width": 360, "height": 756, "focused": true, "minimized": false, "above": false}]"#,
+        ));
+        *older.work_area.lock().unwrap() =
+            Err("org.freedesktop.DBus.Error.UnknownMethod: No such method 'GetWorkArea'".into());
+        let older_bridge = Arc::new(ShellExtBridge::with_client(
+            older.clone(),
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            true,
+        ));
+        let backend_older =
+            WaylandBackend::new_detached_with_shell_ext_and_pid(older_bridge, 4242);
+        backend_older.shared.cache.set_logical_size(Some((1920, 1080)));
+        backend_older.shared.cache.set_position((1920, 0));
+
+        backend_older.watch_own_window();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while older.move_calls.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*older.above_calls.lock().unwrap(), vec![(55, true)]);
+        assert_eq!(*older.move_calls.lock().unwrap(), vec![(55, 3464, 108)]);
     }
 }

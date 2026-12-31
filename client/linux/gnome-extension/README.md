@@ -6,7 +6,7 @@ Kalino works out of the box on GNOME Wayland without this extension using XDG De
 
 - Global window list, geometry, and front-to-back stacking order (for occlusion-aware AT-SPI2 targeting)
 - Window focus / activation by app class, title, or window ID
-- Optional always-on-top toggle (`SetAbove`)
+- Floating panel always-on-top (`SetAbove`) and right-edge panel positioning/docking (`GetWorkArea` + `MoveWindow`) on GNOME Wayland
 - Lightweight, non-reactive click-ring visual feedback at click coordinates
 - Global stop/takeover shortcuts:
   - Dynamic single-key `Esc` (`active-stop-shortcut`) temporarily captured **only while a Kalino agent run is active** (via `SetActive(true)` on `org.heykalino.Shell`), supporting both single-`Esc` stop and double-`Esc` within 0.5s halt, and released immediately when idle or if `kalino-agent` disconnects/crashes so normal applications receive `Esc` undisturbed
@@ -64,6 +64,15 @@ gdbus call --session \
   --dest org.heykalino.Shell \
   --object-path /org/heykalino/Shell \
   --method org.heykalino.Shell.ListWindows
+```
+
+Query the monitor work area for a window (pass `0` for the primary monitor) or move a window to logical coordinates `(x, y)`:
+
+```sh
+gdbus call --session \
+  --dest org.heykalino.Shell \
+  --object-path /org/heykalino/Shell \
+  --method org.heykalino.Shell.GetWorkArea 0
 ```
 
 Test the click ring at logical coordinates `(400, 300)`:

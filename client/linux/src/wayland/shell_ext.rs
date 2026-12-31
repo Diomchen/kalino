@@ -212,6 +212,8 @@ pub trait ShellExtClient: Send + Sync {
     fn list_windows(&self) -> Result<String, String>;
     fn focus_window(&self, id: u32) -> Result<bool, String>;
     fn set_above(&self, id: u32, above: bool) -> Result<bool, String>;
+    fn get_work_area(&self, id: u32) -> Result<(i32, i32, i32, i32), String>;
+    fn move_window(&self, id: u32, x: i32, y: i32) -> Result<bool, String>;
     fn show_click_ring(&self, x: i32, y: i32) -> Result<bool, String>;
     fn set_active(&self, active: bool) -> Result<bool, String>;
 }
@@ -305,9 +307,43 @@ impl ShellExtClient for DbusShellExtClient {
     fn set_above(&self, id: u32, above: bool) -> Result<bool, String> {
         let conn = self.connection()?;
         let proxy = self.shell_proxy(&conn)?;
-        proxy
-            .call("SetAbove", &(id, above))
-            .map_err(|e| e.to_string())
+        match proxy.call("SetAbove", &(id, above)) {
+            Ok(ok) => Ok(ok),
+            Err(e) => {
+                if matches!(e, zbus::Error::InputOutput(_)) {
+                    self.reset_connection();
+                }
+                Err(e.to_string())
+            }
+        }
+    }
+
+    fn get_work_area(&self, id: u32) -> Result<(i32, i32, i32, i32), String> {
+        let conn = self.connection()?;
+        let proxy = self.shell_proxy(&conn)?;
+        match proxy.call("GetWorkArea", &(id,)) {
+            Ok(area) => Ok(area),
+            Err(e) => {
+                if matches!(e, zbus::Error::InputOutput(_)) {
+                    self.reset_connection();
+                }
+                Err(e.to_string())
+            }
+        }
+    }
+
+    fn move_window(&self, id: u32, x: i32, y: i32) -> Result<bool, String> {
+        let conn = self.connection()?;
+        let proxy = self.shell_proxy(&conn)?;
+        match proxy.call("MoveWindow", &(id, x, y)) {
+            Ok(ok) => Ok(ok),
+            Err(e) => {
+                if matches!(e, zbus::Error::InputOutput(_)) {
+                    self.reset_connection();
+                }
+                Err(e.to_string())
+            }
+        }
     }
 
     fn show_click_ring(&self, x: i32, y: i32) -> Result<bool, String> {
@@ -349,6 +385,12 @@ impl ShellExtClient for UnavailableClient {
         Err("companion extension unavailable".to_string())
     }
     fn set_above(&self, _id: u32, _above: bool) -> Result<bool, String> {
+        Err("companion extension unavailable".to_string())
+    }
+    fn get_work_area(&self, _id: u32) -> Result<(i32, i32, i32, i32), String> {
+        Err("companion extension unavailable".to_string())
+    }
+    fn move_window(&self, _id: u32, _x: i32, _y: i32) -> Result<bool, String> {
         Err("companion extension unavailable".to_string())
     }
     fn show_click_ring(&self, _x: i32, _y: i32) -> Result<bool, String> {
@@ -462,6 +504,12 @@ impl ShellExtBridge {
         }
     }
 
+    /// List parsed visible normal windows ordered front-to-back, or `None` when the
+    /// companion extension is unavailable or returns an error.
+    pub fn list_windows_parsed(&self) -> Option<Vec<ShellWindow>> {
+        self.list_parsed()
+    }
+
     /// List visible normal windows ordered front-to-back, translated into stream-local
     /// coordinates by subtracting `origin`.
     pub fn windows(&self, origin: (i32, i32)) -> Vec<Value> {
@@ -503,7 +551,6 @@ impl ShellExtBridge {
     }
 
     /// Toggle always-on-top state for a window by its MetaWindow ID.
-    #[allow(dead_code)]
     pub fn set_above(&self, id: u32, above: bool) -> Result<(), Error> {
         if !self.is_available() {
             return unable("GNOME Shell companion extension is unavailable");
@@ -514,6 +561,46 @@ impl ShellExtBridge {
             Err(e) => {
                 self.mark_unavailable();
                 unable(format!("GNOME Shell SetAbove failed: {e}"))
+            }
+        }
+    }
+
+    /// Query the logical monitor work area `(x, y, width, height)` for the monitor
+    /// containing `id` (or the primary monitor when `id == 0`).
+    ///
+    /// Returns `None` if the extension is unavailable, returns an empty area, or does not
+    /// yet implement `GetWorkArea` (`UnknownMethod`, preserving availability cache).
+    pub fn get_work_area(&self, id: u32) -> Option<(i32, i32, i32, i32)> {
+        if !self.is_available() {
+            return None;
+        }
+        match self.client.get_work_area(id) {
+            Ok((x, y, w, h)) if w > 0 && h > 0 => Some((x, y, w, h)),
+            Ok(_) => None,
+            Err(e) => {
+                if !is_unknown_method_error(&e) {
+                    self.mark_unavailable();
+                }
+                None
+            }
+        }
+    }
+
+    /// Best-effort move of a window to global logical coordinates `(x, y)`.
+    ///
+    /// If an older version of the companion extension is installed without `MoveWindow`
+    /// (`UnknownMethod`), returns `false` without invalidating the availability cache.
+    pub fn move_window(&self, id: u32, x: i32, y: i32) -> bool {
+        if !self.is_available() {
+            return false;
+        }
+        match self.client.move_window(id, x, y) {
+            Ok(ok) => ok,
+            Err(e) => {
+                if !is_unknown_method_error(&e) {
+                    self.mark_unavailable();
+                }
+                false
             }
         }
     }
@@ -693,10 +780,14 @@ mod tests {
         fail_focus: AtomicBool,
         fail_ring: AtomicBool,
         fail_set_active: Mutex<Option<String>>,
+        fail_get_work_area: Mutex<Option<String>>,
+        fail_move_window: Mutex<Option<String>>,
+        work_area: Mutex<(i32, i32, i32, i32)>,
         windows_json: Mutex<String>,
         owner_probes: AtomicUsize,
         focused_ids: Mutex<Vec<u32>>,
         above_calls: Mutex<Vec<(u32, bool)>>,
+        move_calls: Mutex<Vec<(u32, i32, i32)>>,
         ring_calls: Mutex<Vec<(i32, i32)>>,
         active_calls: Mutex<Vec<bool>>,
     }
@@ -709,10 +800,14 @@ mod tests {
                 fail_focus: AtomicBool::new(false),
                 fail_ring: AtomicBool::new(false),
                 fail_set_active: Mutex::new(None),
+                fail_get_work_area: Mutex::new(None),
+                fail_move_window: Mutex::new(None),
+                work_area: Mutex::new((0, 32, 1920, 1048)),
                 windows_json: Mutex::new(windows_json.to_string()),
                 owner_probes: AtomicUsize::new(0),
                 focused_ids: Mutex::new(Vec::new()),
                 above_calls: Mutex::new(Vec::new()),
+                move_calls: Mutex::new(Vec::new()),
                 ring_calls: Mutex::new(Vec::new()),
                 active_calls: Mutex::new(Vec::new()),
             }
@@ -748,6 +843,21 @@ mod tests {
 
         fn set_above(&self, id: u32, above: bool) -> Result<bool, String> {
             self.above_calls.lock().unwrap().push((id, above));
+            Ok(true)
+        }
+
+        fn get_work_area(&self, _id: u32) -> Result<(i32, i32, i32, i32), String> {
+            if let Some(err) = self.fail_get_work_area.lock().unwrap().clone() {
+                return Err(err);
+            }
+            Ok(*self.work_area.lock().unwrap())
+        }
+
+        fn move_window(&self, id: u32, x: i32, y: i32) -> Result<bool, String> {
+            if let Some(err) = self.fail_move_window.lock().unwrap().clone() {
+                return Err(err);
+            }
+            self.move_calls.lock().unwrap().push((id, x, y));
             Ok(true)
         }
 
@@ -878,6 +988,11 @@ mod tests {
         // set_above() forwards to SetAbove.
         bridge.set_above(16, true).unwrap();
         assert_eq!(*client.above_calls.lock().unwrap(), vec![(16, true)]);
+
+        // get_work_area() and move_window() forward to GetWorkArea and MoveWindow.
+        assert_eq!(bridge.get_work_area(16), Some((0, 32, 1920, 1048)));
+        assert!(bridge.move_window(16, 1544, 137));
+        assert_eq!(*client.move_calls.lock().unwrap(), vec![(16, 1544, 137)]);
 
         // show_click_ring() forwards to ShowClickRing.
         assert!(bridge.show_click_ring(2100, 300));
@@ -1099,6 +1214,33 @@ mod tests {
     }
 
     #[test]
+    fn get_work_area_and_move_window_preserve_bridge_on_unknown_method() {
+        let client = Arc::new(MockShellExtClient::available("[]"));
+        let bridge = ShellExtBridge::with_client(
+            client.clone(),
+            Duration::from_secs(5),
+            Duration::from_secs(2),
+            true,
+        );
+
+        // Older extension without GetWorkArea / MoveWindow returns UnknownMethod: bridge stays available.
+        *client.fail_get_work_area.lock().unwrap() =
+            Some("org.freedesktop.DBus.Error.UnknownMethod: No such method 'GetWorkArea'".into());
+        *client.fail_move_window.lock().unwrap() =
+            Some("org.freedesktop.DBus.Error.UnknownMethod: No such method 'MoveWindow'".into());
+        assert_eq!(bridge.get_work_area(1), None);
+        assert!(bridge.is_available());
+        assert!(!bridge.move_window(1, 100, 200));
+        assert!(bridge.is_available());
+
+        // Real transport/service error invalidates availability cache.
+        *client.fail_move_window.lock().unwrap() =
+            Some("org.freedesktop.DBus.Error.ServiceUnknown".into());
+        assert!(!bridge.move_window(1, 100, 200));
+        assert!(!bridge.is_available());
+    }
+
+    #[test]
     fn dbus_set_active_roundtrip_when_session_bus_present() {
         let Ok(probe_conn) = Connection::session() else {
             return;
@@ -1107,6 +1249,7 @@ mod tests {
 
         struct MockShellDbus {
             calls: Arc<Mutex<Vec<bool>>>,
+            moves: Arc<Mutex<Vec<(u32, i32, i32)>>>,
         }
 
         #[zbus::interface(name = "org.heykalino.Shell")]
@@ -1115,11 +1258,20 @@ mod tests {
                 self.calls.lock().unwrap().push(active);
                 true
             }
+            fn get_work_area(&self, _id: u32) -> (i32, i32, i32, i32) {
+                (0, 32, 1920, 1048)
+            }
+            fn move_window(&self, id: u32, x: i32, y: i32) -> bool {
+                self.moves.lock().unwrap().push((id, x, y));
+                true
+            }
         }
 
         let calls = Arc::new(Mutex::new(Vec::new()));
+        let moves = Arc::new(Mutex::new(Vec::new()));
         let svc = MockShellDbus {
             calls: calls.clone(),
+            moves: moves.clone(),
         };
         let _server = Builder::session()
             .expect("server builder")
@@ -1135,5 +1287,8 @@ mod tests {
         assert!(bridge.set_active(true));
         assert!(bridge.set_active(false));
         assert_eq!(*calls.lock().unwrap(), vec![true, false]);
+        assert_eq!(bridge.get_work_area(42), Some((0, 32, 1920, 1048)));
+        assert!(bridge.move_window(42, 1544, 137));
+        assert_eq!(*moves.lock().unwrap(), vec![(42, 1544, 137)]);
     }
 }

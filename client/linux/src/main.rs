@@ -78,7 +78,13 @@ fn with_a_window(agent: &Arc<Agent>, started: &Started, server: &Server, linux: 
     let backend = linux.backend.clone();
     let app = App::new(agent.clone(), move |command| {
         shell.act(command);
-        if command.contains_key("show") {
+        if let Some(layout) = command
+            .get("show")
+            .and_then(serde_json::Value::as_str)
+            .and_then(window::Layout::named)
+        {
+            backend.watch_own_window_for_layout(layout);
+        } else if command.contains_key("show") {
             backend.watch_own_window();
         }
     }, "", || std::process::exit(0));

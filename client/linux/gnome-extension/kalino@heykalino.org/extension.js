@@ -43,6 +43,19 @@ const DBUS_IFACE_XML = `
       <arg type="b" direction="in" name="above"/>
       <arg type="b" direction="out" name="ok"/>
     </method>
+    <method name="GetWorkArea">
+      <arg type="u" direction="in" name="id"/>
+      <arg type="i" direction="out" name="x"/>
+      <arg type="i" direction="out" name="y"/>
+      <arg type="i" direction="out" name="width"/>
+      <arg type="i" direction="out" name="height"/>
+    </method>
+    <method name="MoveWindow">
+      <arg type="u" direction="in" name="id"/>
+      <arg type="i" direction="in" name="x"/>
+      <arg type="i" direction="in" name="y"/>
+      <arg type="b" direction="out" name="ok"/>
+    </method>
     <method name="ShowClickRing">
       <arg type="i" direction="in" name="x"/>
       <arg type="i" direction="in" name="y"/>
@@ -154,6 +167,59 @@ class KalinoShellService {
         else
             win.unmake_above();
 
+        return true;
+    }
+
+    /**
+     * Return the logical work area [x, y, width, height] for the monitor
+     * containing the window `id` (or the primary monitor if `id` is 0 or unknown).
+     *
+     * @param {number} id
+     * @returns {[number, number, number, number]}
+     */
+    GetWorkArea(id) {
+        const win = id ? this._findWindowById(id) : null;
+        let monitorIdx = win ? win.get_monitor() : Main.layoutManager.primaryIndex;
+        if (!Number.isInteger(monitorIdx) ||
+            monitorIdx < 0 ||
+            monitorIdx >= Main.layoutManager.monitors.length)
+            monitorIdx = Main.layoutManager.primaryIndex;
+
+        const area = Main.layoutManager.getWorkAreaForMonitor(monitorIdx);
+        if (!area)
+            return [0, 0, 0, 0];
+
+        return [
+            Math.round(area.x),
+            Math.round(area.y),
+            Math.round(area.width),
+            Math.round(area.height),
+        ];
+    }
+
+    /**
+     * Move a normal, non-minimized, non-fullscreen, non-maximized window to
+     * global logical coordinates (x, y) by its stable MetaWindow ID.
+     *
+     * @param {number} id
+     * @param {number} x
+     * @param {number} y
+     * @returns {boolean}
+     */
+    MoveWindow(id, x, y) {
+        if (!Number.isFinite(x) || !Number.isFinite(y))
+            return false;
+
+        const win = this._findWindowById(id);
+        if (!win)
+            return false;
+        if (win.get_window_type() !== Meta.WindowType.NORMAL)
+            return false;
+        if (win.minimized || win.is_fullscreen() ||
+            win.maximized_horizontally || win.maximized_vertically)
+            return false;
+
+        win.move_frame(false, Math.round(x), Math.round(y));
         return true;
     }
 
