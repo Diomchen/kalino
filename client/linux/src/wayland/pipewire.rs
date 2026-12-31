@@ -711,6 +711,7 @@ pub(crate) fn parse_video_format_pod(bytes: &[u8]) -> Option<(VideoFormat, u32, 
 
 struct CacheInner {
     frame: Option<Frame>,
+    frame_seq: u64,
     logical_size: Option<(u32, u32)>,
     stream_size: Option<(u32, u32)>,
     position: (i32, i32),
@@ -729,6 +730,7 @@ impl FrameCache {
         Self {
             inner: Mutex::new(CacheInner {
                 frame: None,
+                frame_seq: 0,
                 logical_size: None,
                 stream_size: None,
                 position: (0, 0),
@@ -769,6 +771,7 @@ impl FrameCache {
                 s.stream_size = Some((frame.width as u32, frame.height as u32));
             }
             s.frame = Some(frame);
+            s.frame_seq = s.frame_seq.wrapping_add(1);
         }
         self.cond.notify_all();
         self.redraws.note(&[]);
@@ -777,11 +780,43 @@ impl FrameCache {
     pub fn clear(&self) {
         let mut s = self.inner.lock().unwrap();
         s.frame = None;
+        s.frame_seq = 0;
         s.logical_size = None;
         s.stream_size = None;
         s.position = (0, 0);
         s.streaming = false;
         self.cond.notify_all();
+    }
+
+    /// Monotonic sequence number of the latest cached frame (0 before any frame arrives).
+    pub fn frame_seq(&self) -> u64 {
+        self.inner.lock().unwrap().frame_seq
+    }
+
+    /// Whether the cache currently holds a frame or the PipeWire stream is actively streaming.
+    pub fn has_frame_or_streaming(&self) -> bool {
+        let s = self.inner.lock().unwrap();
+        s.frame.is_some() || s.streaming
+    }
+
+    /// Wait up to `wait` for a frame strictly newer than `seq`, returning `None` on timeout.
+    pub fn wait_newer_than(&self, seq: u64, wait: Duration) -> Option<Frame> {
+        let guard = self.inner.lock().unwrap();
+        if guard.frame_seq != seq && guard.frame.is_some() {
+            return guard.frame.clone();
+        }
+        if wait.is_zero() {
+            return None;
+        }
+        let (guard, _) = self
+            .cond
+            .wait_timeout_while(guard, wait, |s| s.frame_seq == seq)
+            .unwrap();
+        if guard.frame_seq != seq {
+            guard.frame.clone()
+        } else {
+            None
+        }
     }
 
     /// Return the latest cached frame, waiting up to `wait` if none has arrived yet.
@@ -1325,5 +1360,35 @@ mod tests {
         if std::path::Path::new("/usr/lib/x86_64-linux-gnu/libpipewire-0.3.so.0").exists() {
             assert!(load_pw_api().is_ok());
         }
+    }
+
+    #[test]
+    fn frame_cache_wait_newer_than_returns_fresh_frame_and_times_out_cleanly() {
+        let cache = Arc::new(FrameCache::new());
+        assert_eq!(cache.frame_seq(), 0);
+        assert!(!cache.has_frame_or_streaming());
+
+        let f1 = Frame::new(2, 2, vec![1u8; 16]).unwrap();
+        cache.update_frame(f1);
+        let seq1 = cache.frame_seq();
+        assert_eq!(seq1, 1);
+        assert!(cache.has_frame_or_streaming());
+
+        // No newer frame -> times out cleanly returning None.
+        assert!(cache.wait_newer_than(seq1, Duration::from_millis(10)).is_none());
+
+        // Newer frame delivered from another thread wakes wait_newer_than immediately.
+        let cache_bg = cache.clone();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            let f2 = Frame::new(2, 2, vec![99u8; 16]).unwrap();
+            cache_bg.update_frame(f2);
+        });
+        let fresh = cache
+            .wait_newer_than(seq1, Duration::from_secs(1))
+            .expect("should wake with newer frame");
+        t.join().unwrap();
+        assert_eq!(fresh.pixels[0], 99);
+        assert_eq!(cache.frame_seq(), 2);
     }
 }

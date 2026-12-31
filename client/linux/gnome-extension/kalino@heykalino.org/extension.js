@@ -22,6 +22,9 @@ const BUS_NAME = 'org.heykalino.Shell';
 const OBJECT_PATH = '/org/heykalino/Shell';
 const STOP_SHORTCUT_KEY = 'stop-shortcut';
 const ACTIVE_STOP_SHORTCUT_KEY = 'active-stop-shortcut';
+const TOGGLE_SHORTCUT_KEY = 'toggle-shortcut';
+
+const HIDDEN_SAFETY_TIMEOUT_MS = 10000;
 
 const RING_SIZE = 36;
 const RING_DURATION_MS = 300;
@@ -65,7 +68,14 @@ const DBUS_IFACE_XML = `
       <arg type="b" direction="in" name="active"/>
       <arg type="b" direction="out" name="ok"/>
     </method>
+    <method name="SetWindowHidden">
+      <arg type="u" direction="in" name="id"/>
+      <arg type="b" direction="in" name="hidden"/>
+      <arg type="b" direction="in" name="passthrough"/>
+      <arg type="b" direction="out" name="ok"/>
+    </method>
     <signal name="StopRequested"/>
+    <signal name="ToggleRequested"/>
   </interface>
 </node>
 `;
@@ -248,6 +258,26 @@ class KalinoShellService {
         invocation.return_value(new GLib.Variant('(b)', [ok]));
     }
 
+    /**
+     * Temporarily hide a normal window from compositor rendering (and optionally pointer
+     * hit-testing when `passthrough` is true) on behalf of the calling D-Bus client.
+     * Tracks `invocation.get_sender()` and arms a safety timeout so the window can never
+     * stay stuck hidden if the client disconnects, crashes, or hangs.
+     *
+     * @param {[number, boolean, boolean]} params
+     * @param {Gio.DBusMethodInvocation} invocation
+     */
+    SetWindowHiddenAsync([id, hidden, passthrough], invocation) {
+        const sender = invocation.get_sender();
+        const ok = this._extension.setWindowHidden(
+            sender,
+            id,
+            Boolean(hidden),
+            Boolean(passthrough),
+        );
+        invocation.return_value(new GLib.Variant('(b)', [ok]));
+    }
+
     _findWindowById(id) {
         for (const actor of global.get_window_actors()) {
             const win = actor.get_meta_window?.();
@@ -262,7 +292,10 @@ export default class KalinoShellExtension extends Extension {
     enable() {
         this._activeRings = new Set();
         this._activeSenders = new Map();
+        this._hiddenWindows = new Map();
+        this._hiddenSenderWatches = new Map();
         this._activeKeybindingRegistered = false;
+        this._toggleKeybindingRegistered = false;
         this._service = new KalinoShellService(this);
         this._dbusObj = Gio.DBusExportedObject.wrapJSObject(DBUS_IFACE_XML, this._service);
         this._dbusObj.export(Gio.DBus.session, OBJECT_PATH);
@@ -274,13 +307,14 @@ export default class KalinoShellExtension extends Extension {
             null,
             null,
         );
-        this._registerStopShortcut();
+        this._registerShortcuts();
     }
 
     disable() {
+        this._restoreAllHiddenWindows();
         this._clearActiveSenders();
         this._unregisterActiveStopShortcut();
-        this._unregisterStopShortcut();
+        this._unregisterShortcuts();
         this._clearClickRings();
 
         if (this._dbusObj) {
@@ -296,12 +330,23 @@ export default class KalinoShellExtension extends Extension {
         this._service = null;
     }
 
-    _registerStopShortcut() {
+    _registerShortcuts() {
         this._keybindingRegistered = false;
+        this._toggleKeybindingRegistered = false;
         this._settings = null;
 
         try {
             this._settings = this.getSettings();
+        } catch (err) {
+            console.warn(
+                `Kalino: failed to load GSettings schema ` +
+                `(compile schemas with 'glib-compile-schemas schemas/' to enable shortcuts): ${err.message}`,
+            );
+            this._settings = null;
+            return;
+        }
+
+        try {
             Main.wm.addKeybinding(
                 STOP_SHORTCUT_KEY,
                 this._settings,
@@ -315,15 +360,35 @@ export default class KalinoShellExtension extends Extension {
                 `Kalino: failed to register '${STOP_SHORTCUT_KEY}' keybinding ` +
                 `(compile schemas with 'glib-compile-schemas schemas/' to enable): ${err.message}`,
             );
-            this._settings = null;
             this._keybindingRegistered = false;
+        }
+
+        try {
+            Main.wm.addKeybinding(
+                TOGGLE_SHORTCUT_KEY,
+                this._settings,
+                Meta.KeyBindingFlags.IGNORE_AUTOREPEAT,
+                Shell.ActionMode.NORMAL | Shell.ActionMode.OVERVIEW,
+                () => this._onToggleShortcut(),
+            );
+            this._toggleKeybindingRegistered = true;
+        } catch (err) {
+            console.warn(
+                `Kalino: failed to register '${TOGGLE_SHORTCUT_KEY}' keybinding ` +
+                `(recompile schemas with 'glib-compile-schemas schemas/' to enable): ${err.message}`,
+            );
+            this._toggleKeybindingRegistered = false;
         }
     }
 
-    _unregisterStopShortcut() {
+    _unregisterShortcuts() {
         if (this._keybindingRegistered) {
             Main.wm.removeKeybinding(STOP_SHORTCUT_KEY);
             this._keybindingRegistered = false;
+        }
+        if (this._toggleKeybindingRegistered) {
+            Main.wm.removeKeybinding(TOGGLE_SHORTCUT_KEY);
+            this._toggleKeybindingRegistered = false;
         }
         this._settings = null;
     }
@@ -437,6 +502,222 @@ export default class KalinoShellExtension extends Extension {
             this._dbusObj.emit_signal('StopRequested', null);
         } catch (err) {
             console.warn(`Kalino: failed to emit StopRequested signal: ${err.message}`);
+        }
+    }
+
+    _onToggleShortcut() {
+        if (!this._dbusObj)
+            return;
+
+        try {
+            this._dbusObj.emit_signal('ToggleRequested', null);
+        } catch (err) {
+            console.warn(`Kalino: failed to emit ToggleRequested signal: ${err.message}`);
+        }
+    }
+
+    /**
+     * Temporarily hide or restore a normal window on behalf of `sender`.
+     *
+     * - When `passthrough` is false (screenshot capture): hides the compositor actor
+     *   (`actor.hide()`) and queues a stage redraw so PipeWire ScreenCast captures a clean
+     *   frame without focus changes or minimize animations.
+     * - When `passthrough` is true (overlapping pointer action): also minimizes the window
+     *   (suppressing WM transitions) so Mutter stops routing Wayland pointer events to it.
+     *
+     * @param {string|null} sender
+     * @param {number} id
+     * @param {boolean} hidden
+     * @param {boolean} passthrough
+     * @returns {boolean}
+     */
+    setWindowHidden(sender, id, hidden, passthrough) {
+        if (!sender || !this._hiddenWindows || !this._hiddenSenderWatches)
+            return false;
+
+        if (hidden) {
+            const pair = this._findActorAndWindowById(id);
+            if (!pair)
+                return false;
+            const {actor, win} = pair;
+            if (win.get_window_type() !== Meta.WindowType.NORMAL)
+                return false;
+
+            let entry = this._hiddenWindows.get(id);
+            if (!entry) {
+                entry = {
+                    senderCounts: new Map(),
+                    passthrough: false,
+                    wasAbove: Boolean(win.is_above()),
+                    wasMinimizedByUs: false,
+                    timeoutId: 0,
+                };
+                this._hiddenWindows.set(id, entry);
+            }
+
+            const prevCount = entry.senderCounts.get(sender) ?? 0;
+            entry.senderCounts.set(sender, prevCount + 1);
+            this._watchHiddenSender(sender, id);
+
+            // Apply visual hide on the compositor actor immediately.
+            actor.remove_all_transitions();
+            actor.hide();
+
+            // Upgrade to input passthrough when requested by temporarily minimizing the window
+            // so Mutter's Wayland pointer hit-testing routes events to the window underneath.
+            if (passthrough && !entry.passthrough) {
+                entry.passthrough = true;
+                if (!win.minimized) {
+                    entry.wasMinimizedByUs = true;
+                    win.minimize();
+                    actor.remove_all_transitions();
+                    actor.hide();
+                }
+            }
+
+            this._armHiddenSafetyTimeout(id, entry);
+            global.stage.queue_redraw();
+            return true;
+        }
+
+        // Release hide reference for this sender (idempotent if already restored).
+        const entry = this._hiddenWindows.get(id);
+        if (!entry)
+            return true;
+
+        const prevCount = entry.senderCounts.get(sender) ?? 0;
+        if (prevCount <= 1) {
+            entry.senderCounts.delete(sender);
+            this._untrackHiddenSenderWindow(sender, id);
+        } else {
+            entry.senderCounts.set(sender, prevCount - 1);
+        }
+
+        if (entry.senderCounts.size === 0)
+            this._restoreHiddenWindow(id);
+
+        return true;
+    }
+
+    _findActorAndWindowById(id) {
+        for (const actor of global.get_window_actors()) {
+            const win = actor.get_meta_window?.();
+            if (win && win.get_id() === id)
+                return {actor, win};
+        }
+        return null;
+    }
+
+    _armHiddenSafetyTimeout(id, entry) {
+        if (entry.timeoutId) {
+            GLib.source_remove(entry.timeoutId);
+            entry.timeoutId = 0;
+        }
+        entry.timeoutId = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT,
+            HIDDEN_SAFETY_TIMEOUT_MS,
+            () => {
+                entry.timeoutId = 0;
+                this._restoreHiddenWindow(id);
+                return GLib.SOURCE_REMOVE;
+            },
+        );
+    }
+
+    _watchHiddenSender(sender, id) {
+        let info = this._hiddenSenderWatches.get(sender);
+        if (!info) {
+            const watchId = Gio.bus_watch_name(
+                Gio.BusType.SESSION,
+                sender,
+                Gio.BusNameWatcherFlags.NONE,
+                null,
+                () => this._onHiddenSenderVanished(sender),
+            );
+            info = {watchId, windowIds: new Set()};
+            this._hiddenSenderWatches.set(sender, info);
+        }
+        info.windowIds.add(id);
+    }
+
+    _untrackHiddenSenderWindow(sender, id) {
+        const info = this._hiddenSenderWatches?.get(sender);
+        if (!info)
+            return;
+        info.windowIds.delete(id);
+        if (info.windowIds.size === 0) {
+            this._hiddenSenderWatches.delete(sender);
+            if (info.watchId)
+                Gio.bus_unwatch_name(info.watchId);
+        }
+    }
+
+    _onHiddenSenderVanished(sender) {
+        const info = this._hiddenSenderWatches?.get(sender);
+        if (!info)
+            return;
+
+        this._hiddenSenderWatches.delete(sender);
+        if (info.watchId)
+            Gio.bus_unwatch_name(info.watchId);
+
+        for (const id of [...info.windowIds]) {
+            const entry = this._hiddenWindows?.get(id);
+            if (!entry)
+                continue;
+            entry.senderCounts.delete(sender);
+            if (entry.senderCounts.size === 0)
+                this._restoreHiddenWindow(id);
+        }
+    }
+
+    _restoreHiddenWindow(id) {
+        const entry = this._hiddenWindows?.get(id);
+        if (!entry)
+            return;
+
+        this._hiddenWindows.delete(id);
+        if (entry.timeoutId) {
+            GLib.source_remove(entry.timeoutId);
+            entry.timeoutId = 0;
+        }
+        for (const sender of [...entry.senderCounts.keys()])
+            this._untrackHiddenSenderWindow(sender, id);
+        entry.senderCounts.clear();
+
+        const pair = this._findActorAndWindowById(id);
+        if (!pair)
+            return;
+
+        const {actor, win} = pair;
+        if (entry.wasMinimizedByUs && win.minimized)
+            win.unminimize();
+
+        actor.remove_all_transitions();
+        actor.set_scale(1.0, 1.0);
+        actor.opacity = 255;
+        actor.show();
+
+        if (entry.wasAbove && !win.is_above())
+            win.make_above();
+
+        global.stage.queue_redraw();
+    }
+
+    _restoreAllHiddenWindows() {
+        if (this._hiddenWindows) {
+            for (const id of [...this._hiddenWindows.keys()])
+                this._restoreHiddenWindow(id);
+            this._hiddenWindows.clear();
+            this._hiddenWindows = null;
+        }
+        if (this._hiddenSenderWatches) {
+            for (const info of this._hiddenSenderWatches.values()) {
+                if (info.watchId)
+                    Gio.bus_unwatch_name(info.watchId);
+            }
+            this._hiddenSenderWatches.clear();
+            this._hiddenSenderWatches = null;
         }
     }
 

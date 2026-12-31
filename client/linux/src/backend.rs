@@ -88,6 +88,12 @@ pub trait Backend: Send + Sync {
     /// Start background input takeover / signal monitoring for the agent.
     fn watch(&self, _agent: Arc<Agent>) {}
 
+    /// Register a callback invoked when a global show/hide window toggle shortcut triggers.
+    /// The argument is `Some(true)` when the backend knows the window is not visible on the
+    /// active workspace (e.g. minimized externally) and must be shown, or `None` for normal toggle.
+    /// No-op on backends without a global window toggle shortcut.
+    fn on_toggle_window(&self, _callback: Arc<dyn Fn(Option<bool>) + Send + Sync>) {}
+
     /// Notify the backend when an agent run becomes active (acting/choosing) or returns to idle.
     /// No-op on backends that do not dynamically toggle global single-key Esc capture.
     fn set_active(&self, _active: bool) {}

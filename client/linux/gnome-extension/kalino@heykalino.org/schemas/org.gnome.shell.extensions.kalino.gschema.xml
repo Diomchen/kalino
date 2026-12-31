@@ -11,5 +11,10 @@
       <summary>Active-run single-key stop shortcut</summary>
       <description>Global keyboard shortcut temporarily captured while a Kalino agent run is active and released immediately when idle.</description>
     </key>
+    <key name="toggle-shortcut" type="as">
+      <default>['&lt;Super&gt;k']</default>
+      <summary>Global show/hide window toggle shortcut</summary>
+      <description>Global keyboard shortcut that toggles Kalino's floating window visibility.</description>
+    </key>
   </schema>
 </schemalist>

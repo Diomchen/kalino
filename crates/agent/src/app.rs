@@ -99,6 +99,15 @@ impl App {
         self.seen.lock().unwrap().shown
     }
 
+    /// Toggle the window's visibility: hide it when shown, open it when hidden or minimized.
+    pub fn toggle(&self) {
+        if self.shown() {
+            self.hide();
+        } else {
+            self.open(None);
+        }
+    }
+
     /// What happened in the window (window::Told).
     pub fn happened(&self, h: Happened) {
         match h {
