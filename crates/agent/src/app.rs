@@ -229,6 +229,7 @@ impl App {
 
     /// Kalino quits: the core it runs stopped first, then the window, then the agent.
     pub fn quit(&self) {
+        self.agent.set_active(false);
         let core = self.core.lock().unwrap().clone();
         if let Some(c) = core {
             c.stop(3.0);

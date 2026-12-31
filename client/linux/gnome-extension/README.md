@@ -8,7 +8,9 @@ Kalino works out of the box on GNOME Wayland without this extension using XDG De
 - Window focus / activation by app class, title, or window ID
 - Optional always-on-top toggle (`SetAbove`)
 - Lightweight, non-reactive click-ring visual feedback at click coordinates
-- Global stop/takeover shortcut (`<Super>Escape` by default), enabling reliable takeover on GNOME 45–47 without requiring GNOME 48's `GlobalShortcuts` Portal
+- Global stop/takeover shortcuts:
+  - Dynamic single-key `Esc` (`active-stop-shortcut`) temporarily captured **only while a Kalino agent run is active** (via `SetActive(true)` on `org.heykalino.Shell`), supporting both single-`Esc` stop and double-`Esc` within 0.5s halt, and released immediately when idle or if `kalino-agent` disconnects/crashes so normal applications receive `Esc` undisturbed
+  - Always-on `<Super>Escape` fallback (`stop-shortcut`), enabling reliable takeover on GNOME 45–48 even without `GlobalShortcuts` Portal
 
 The extension is strictly local to GNOME Shell: it makes no network calls, spawns no subprocesses, and executes no `eval`.
 
@@ -83,11 +85,23 @@ gdbus monitor --session \
   --object-path /org/heykalino/Shell
 ```
 
-Customize the global stop shortcut (or disable it with `[]`):
+Customize the always-on fallback stop shortcut or the dynamic active-run single-key shortcut (or disable either with `[]`):
 
 ```sh
 gsettings --schemadir ~/.local/share/gnome-shell/extensions/kalino@heykalino.org/schemas \
   set org.gnome.shell.extensions.kalino stop-shortcut "['<Super>Escape']"
+
+gsettings --schemadir ~/.local/share/gnome-shell/extensions/kalino@heykalino.org/schemas \
+  set org.gnome.shell.extensions.kalino active-stop-shortcut "['Escape']"
+```
+
+Test dynamic single-key `Esc` capture via D-Bus (`SetActive(true)` binds `active-stop-shortcut` for the calling bus connection; `SetActive(false)` or closing the connection immediately releases it):
+
+```sh
+gdbus call --session \
+  --dest org.heykalino.Shell \
+  --object-path /org/heykalino/Shell \
+  --method org.heykalino.Shell.SetActive true
 ```
 
 ## Disable / Uninstall

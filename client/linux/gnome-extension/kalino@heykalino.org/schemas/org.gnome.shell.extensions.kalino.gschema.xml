@@ -6,5 +6,10 @@
       <summary>Global stop/takeover shortcut</summary>
       <description>Global keyboard shortcut that immediately stops or takes over from Kalino.</description>
     </key>
+    <key name="active-stop-shortcut" type="as">
+      <default>['Escape']</default>
+      <summary>Active-run single-key stop shortcut</summary>
+      <description>Global keyboard shortcut temporarily captured while a Kalino agent run is active and released immediately when idle.</description>
+    </key>
   </schema>
 </schemalist>

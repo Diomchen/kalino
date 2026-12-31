@@ -48,6 +48,11 @@ export function idle(s: P.State | null): boolean {
   return !s || s.state === "Listening";
 }
 
+/** Whether the core is currently acting or waiting for the user to choose (an active run that Esc can interrupt). */
+export function active(s: P.State | null): boolean {
+  return s?.state === "Acting" || s?.state === "Choose";
+}
+
 /** The states a run stops in until the user speaks again: paused, all paused, stuck. */
 const STOPPED: P.State["state"][] = ["Paused", "All paused", "Stuck"];
 

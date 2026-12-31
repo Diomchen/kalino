@@ -44,6 +44,9 @@ impl Desktop for Linux {
     fn check_input(&self, generation: u64) -> Result<(), Error> {
         self.backend.check_input(generation)
     }
+    fn set_active(&self, active: bool) {
+        self.backend.set_active(active)
+    }
     fn redraws(&self) -> Option<Arc<Redraws>> {
         self.backend.redraws()
     }

@@ -144,6 +144,42 @@ describe("the window", () => {
     expect(all(".bubbled")).toEqual([]);
   });
 
+  it("stops an active run on bare Esc in the window (including double-Esc), without stealing Esc when idle or in selects/IME/settings inputs", () => {
+    // Idle: Esc does nothing.
+    key(document.body, { key: "Escape" });
+    expect(sent).toEqual([]);
+
+    // Active run (Acting): bare Esc sends host-stop, even when focus is in the message box.
+    show(sample("show-state-acting"));
+    const box = one("textarea") as HTMLTextAreaElement;
+    key(box, { key: "Escape", repeat: true });
+    key(box, { key: "Escape", isComposing: true });
+    key(box, { key: "Escape", ctrlKey: true });
+    expect(sent).toEqual([]);
+
+    key(box, { key: "Escape" });
+    expect(sent).toEqual([sample("host-stop")]);
+
+    // Immediate transition to Stopped still allows the second Esc within 0.5 s for double-Esc halt.
+    show({ state: "Stopped", status: "Stopped" });
+    key(document.body, { key: "Escape" });
+    expect(sent).toEqual([sample("host-stop"), sample("host-stop")]);
+
+    // In settings: Esc inside a <select> or <input> must not steal Esc.
+    sent.length = 0;
+    show(sample("show-providers"));
+    show(sample("show-config"));
+    show({ state: "Choose", status: "Choose" });
+    settings();
+    const effort = one('select[aria-label="Thinking level"]');
+    key(effort, { key: "Escape" });
+    const head = all(".provider .head").find((e) => e.querySelector(".title")?.textContent === "Claude")!;
+    click(head);
+    const pw = one('.provider input[type="password"]');
+    key(pw, { key: "Escape" });
+    expect(sent).toEqual([]);
+  });
+
   it("switches between the small panel and the large window, and asks the app to dock or enlarge it", () => {
     click(button("Large window"));
     expect(one(".window").classList.contains("large")).toBe(true);

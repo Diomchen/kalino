@@ -12,7 +12,7 @@
   import { Conversation as Lines, type Row } from "./conversation";
   import { due, type Transfer } from "./guide";
   import { listen, send } from "./host";
-  import { standing } from "./look";
+  import { active, standing } from "./look";
   import { signingIn } from "./settings";
   import Composer from "./Composer.svelte";
   import Conversation from "./Conversation.svelte";
@@ -117,7 +117,40 @@
     lines = new Lines();
     rows = [];
   }
+
+  let lastEscStopAt = 0;
+
+  /** In-window Esc fallback when the Kalino window itself is focused (e.g. on GNOME Wayland without the Shell
+   *  companion extension): stops an active run (and supports double-Esc within 0.5 s) without stealing Esc from
+   *  native selects, dialogs, IME composition, or settings inputs. */
+  function onkeydown(e: KeyboardEvent) {
+    if (e.key !== "Escape" || e.defaultPrevented || e.repeat || e.isComposing || e.keyCode === 229) {
+      return;
+    }
+    if (e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) {
+      return;
+    }
+    const target = e.target as HTMLElement | null;
+    if (target) {
+      const tag = target.tagName;
+      if (tag === "SELECT" || target.closest('dialog, [role="dialog"]')) {
+        return;
+      }
+      if (shown !== "conversation" && tag === "INPUT") {
+        return;
+      }
+    }
+    const now = Date.now();
+    if (!active(run) && now - lastEscStopAt >= 500) {
+      return;
+    }
+    e.preventDefault();
+    lastEscStopAt = now;
+    send({ kind: "stop" });
+  }
 </script>
+
+<svelte:window {onkeydown}/>
 
 <div class={["window", { large }]}>
   <main class="panel">
