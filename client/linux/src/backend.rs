@@ -9,6 +9,7 @@ use kalino_agent_core::{
     agent::Agent,
     frame::Frame,
     rest::Redraws,
+    window::Layout,
     wire::{unable, Error},
 };
 use serde_json::Value;
@@ -94,6 +95,12 @@ pub trait Backend: Send + Sync {
     /// Track the agent's own floating window once shown so pointer activity over it does not
     /// trigger user takeover. No-op on backends without global window tracking.
     fn watch_own_window(&self) {}
+
+    /// Track the agent's own window once shown in a specific layout (`Panel` or `Window`).
+    /// Defaults to calling `watch_own_window()`.
+    fn watch_own_window_for_layout(&self, _layout: Layout) {
+        self.watch_own_window();
+    }
 
     /// Damage/redraw notification stream, if supported by the backend.
     fn redraws(&self) -> Option<Arc<Redraws>> {
