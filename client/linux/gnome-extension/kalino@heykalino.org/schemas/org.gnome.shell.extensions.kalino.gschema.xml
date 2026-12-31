@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.kalino" path="/org/gnome/shell/extensions/kalino/">
+    <key name="stop-shortcut" type="as">
+      <default>['&lt;Super&gt;Escape']</default>
+      <summary>Global stop/takeover shortcut</summary>
+      <description>Global keyboard shortcut that immediately stops or takes over from Kalino.</description>
+    </key>
+  </schema>
+</schemalist>

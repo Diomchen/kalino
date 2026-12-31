@@ -1,7 +1,8 @@
 {
   "uuid": "kalino@heykalino.org",
   "name": "Kalino Shell Companion",
-  "description": "Optional companion extension for Kalino providing window geometry, stacking order, window focus/activation, and click-ring feedback on GNOME Wayland.",
+  "description": "Optional companion extension for Kalino providing window geometry, stacking order, window focus/activation, click-ring feedback, and a global stop/takeover shortcut on GNOME Wayland.",
+  "settings-schema": "org.gnome.shell.extensions.kalino",
   "shell-version": [
     "45",
     "46",

@@ -11,10 +11,14 @@
 
 use kalino_agent_core::wire::{unable, Error};
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::{Duration, Instant};
-use zbus::blocking::{connection::Builder, proxy, Connection, Proxy};
+use zbus::blocking::{connection::Builder, proxy, Connection, MessageIterator, Proxy};
 use zbus::proxy::CacheProperties;
+use zbus::MatchRule;
 
 /// Session D-Bus well-known name exported by the optional GNOME Shell companion extension.
 pub const SHELL_EXT_BUS: &str = "org.heykalino.Shell";
@@ -22,6 +26,8 @@ pub const SHELL_EXT_BUS: &str = "org.heykalino.Shell";
 pub const SHELL_EXT_PATH: &str = "/org/heykalino/Shell";
 /// Interface name exported by the companion extension.
 pub const SHELL_EXT_IFACE: &str = "org.heykalino.Shell";
+/// Session D-Bus signal emitted by the companion extension when the global stop shortcut triggers.
+pub const STOP_REQUESTED_SIGNAL: &str = "StopRequested";
 
 const DBUS_SERVICE: &str = "org.freedesktop.DBus";
 const DBUS_PATH: &str = "/org/freedesktop/DBus";
@@ -516,6 +522,105 @@ impl Default for ShellExtBridge {
     }
 }
 
+/// Build the D-Bus signal match rule for `org.heykalino.Shell::StopRequested` at
+/// `/org/heykalino/Shell`.
+///
+/// Subscribing by well-known `sender` succeeds even when the companion extension is not yet
+/// installed or enabled, and automatically receives signals if the extension is enabled or
+/// restarted after `kalino-agent` starts.
+pub fn stop_requested_match_rule() -> Result<MatchRule<'static>, zbus::Error> {
+    let rule = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(SHELL_EXT_BUS)?
+        .path(SHELL_EXT_PATH)?
+        .interface(SHELL_EXT_IFACE)?
+        .member(STOP_REQUESTED_SIGNAL)?
+        .build();
+    Ok(rule)
+}
+
+/// Check whether a received D-Bus signal header matches `org.heykalino.Shell::StopRequested`
+/// on `/org/heykalino/Shell`.
+pub fn is_stop_requested_signal(
+    path: Option<&str>,
+    interface: Option<&str>,
+    member: Option<&str>,
+) -> bool {
+    path == Some(SHELL_EXT_PATH)
+        && interface == Some(SHELL_EXT_IFACE)
+        && member == Some(STOP_REQUESTED_SIGNAL)
+}
+
+/// Handle to the background session D-Bus listener for `org.heykalino.Shell::StopRequested`.
+///
+/// Dropping or closing the handle suppresses any further callback invocations cleanly.
+pub struct ShellExtStopHandle {
+    stopped: Arc<AtomicBool>,
+}
+
+impl ShellExtStopHandle {
+    /// Start listening for `org.heykalino.Shell::StopRequested` on the session D-Bus in a
+    /// non-blocking background thread. Returns immediately.
+    pub fn start(on_stop_requested: Arc<dyn Fn() + Send + Sync>) -> Self {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let thread_stopped = stopped.clone();
+        let _ = std::thread::Builder::new()
+            .name("kalino-shell-ext-stop".into())
+            .spawn(move || {
+                run_stop_signal_listener(thread_stopped, on_stop_requested);
+            });
+        Self { stopped }
+    }
+
+    /// Mark the listener stopped so no further `StopRequested` callbacks are dispatched.
+    pub fn close(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for ShellExtStopHandle {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn run_stop_signal_listener(
+    stopped: Arc<AtomicBool>,
+    on_stop_requested: Arc<dyn Fn() + Send + Sync>,
+) {
+    if stopped.load(Ordering::SeqCst) {
+        return;
+    }
+
+    let Ok(conn) = Connection::session() else {
+        return;
+    };
+
+    let Ok(rule) = stop_requested_match_rule() else {
+        return;
+    };
+
+    let Ok(iter) = MessageIterator::for_match_rule(rule, &conn, None) else {
+        return;
+    };
+
+    for msg in iter {
+        if stopped.load(Ordering::SeqCst) {
+            break;
+        }
+        let Ok(msg) = msg else {
+            break;
+        };
+        let hdr = msg.header();
+        let path = hdr.path().map(|p| p.as_str());
+        let iface = hdr.interface().map(|i| i.as_str());
+        let member = hdr.member().map(|m| m.as_str());
+        if is_stop_requested_signal(path, iface, member) {
+            on_stop_requested();
+        }
+    }
+}
+
 /// Whether click-ring feedback is enabled (on by default when the companion extension is active,
 /// matching X11's click ring; set `KALINO_CLICK_RING=0` or `false` to opt out).
 pub(crate) fn click_ring_enabled_from_env() -> bool {
@@ -763,5 +868,150 @@ mod tests {
         assert!(bridge.is_available());
         assert!(!bridge.show_click_ring(100, 200));
         assert!(client.ring_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stop_requested_match_rule_and_signal_matching() {
+        let rule = stop_requested_match_rule().expect("match rule should build");
+        assert_eq!(rule.msg_type(), Some(zbus::message::Type::Signal));
+        assert_eq!(
+            rule.sender().map(|s| s.as_str()),
+            Some(SHELL_EXT_BUS)
+        );
+        assert_eq!(
+            rule.path_spec(),
+            Some(&zbus::match_rule::PathSpec::Path(
+                SHELL_EXT_PATH.try_into().unwrap()
+            ))
+        );
+        assert!(rule.to_string().contains("type='signal'"));
+        assert!(rule.to_string().contains("sender='org.heykalino.Shell'"));
+        assert!(rule.to_string().contains("path='/org/heykalino/Shell'"));
+        assert!(rule.to_string().contains("interface='org.heykalino.Shell'"));
+        assert!(rule.to_string().contains("member='StopRequested'"));
+        assert_eq!(
+            rule.interface().map(|i| i.as_str()),
+            Some(SHELL_EXT_IFACE)
+        );
+        assert_eq!(
+            rule.member().map(|m| m.as_str()),
+            Some(STOP_REQUESTED_SIGNAL)
+        );
+
+        assert!(is_stop_requested_signal(
+            Some(SHELL_EXT_PATH),
+            Some(SHELL_EXT_IFACE),
+            Some(STOP_REQUESTED_SIGNAL),
+        ));
+        assert!(!is_stop_requested_signal(
+            Some("/org/heykalino/Other"),
+            Some(SHELL_EXT_IFACE),
+            Some(STOP_REQUESTED_SIGNAL),
+        ));
+        assert!(!is_stop_requested_signal(
+            Some(SHELL_EXT_PATH),
+            Some("org.other.Shell"),
+            Some(STOP_REQUESTED_SIGNAL),
+        ));
+        assert!(!is_stop_requested_signal(
+            Some(SHELL_EXT_PATH),
+            Some(SHELL_EXT_IFACE),
+            Some("OtherSignal"),
+        ));
+        assert!(!is_stop_requested_signal(
+            None,
+            Some(SHELL_EXT_IFACE),
+            Some(STOP_REQUESTED_SIGNAL),
+        ));
+    }
+
+    #[test]
+    fn stop_handle_gracefully_handles_missing_session_dbus() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = hits.clone();
+        // Must return immediately without panicking or blocking even when no D-Bus session exists.
+        let handle = ShellExtStopHandle::start(Arc::new(move || {
+            hits_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+        handle.close();
+        drop(handle);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn stop_handle_receives_signal_across_late_start_and_restart_when_session_bus_present() {
+        // Only run the live D-Bus assertion when a session bus is available (e.g. dbus-run-session).
+        let Ok(probe_conn) = Connection::session() else {
+            return;
+        };
+        drop(probe_conn);
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = hits.clone();
+
+        // Start listening BEFORE org.heykalino.Shell has any owner on the session bus.
+        let handle = ShellExtStopHandle::start(Arc::new(move || {
+            hits_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+        std::thread::sleep(Duration::from_millis(100));
+
+        // 1. Extension starts later, claims org.heykalino.Shell, and emits StopRequested.
+        {
+            let ext_conn = Connection::session().expect("extension session conn");
+            ext_conn
+                .request_name(SHELL_EXT_BUS)
+                .expect("request_name org.heykalino.Shell");
+            ext_conn
+                .emit_signal(
+                    None::<&str>,
+                    SHELL_EXT_PATH,
+                    SHELL_EXT_IFACE,
+                    STOP_REQUESTED_SIGNAL,
+                    &(),
+                )
+                .expect("emit first StopRequested");
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while hits.load(Ordering::SeqCst) < 1 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+        }
+
+        // 2. Extension restarts (previous owner dropped, new connection claims org.heykalino.Shell).
+        std::thread::sleep(Duration::from_millis(50));
+        let ext_conn2 = Connection::session().expect("extension restart session conn");
+        ext_conn2
+            .request_name(SHELL_EXT_BUS)
+            .expect("re-claim org.heykalino.Shell");
+        ext_conn2
+            .emit_signal(
+                None::<&str>,
+                SHELL_EXT_PATH,
+                SHELL_EXT_IFACE,
+                STOP_REQUESTED_SIGNAL,
+                &(),
+            )
+            .expect("emit second StopRequested");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while hits.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // 3. Closing the handle suppresses any further callbacks.
+        handle.close();
+        ext_conn2
+            .emit_signal(
+                None::<&str>,
+                SHELL_EXT_PATH,
+                SHELL_EXT_IFACE,
+                STOP_REQUESTED_SIGNAL,
+                &(),
+            )
+            .expect("emit third StopRequested");
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }

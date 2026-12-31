@@ -23,7 +23,7 @@ use kalino_agent_core::{
 use pipewire::{FrameCache, PipeWireCapture};
 use portal::{DbusPortalInput, PortalError, PortalInput};
 use serde_json::Value;
-use shell_ext::ShellExtBridge;
+use shell_ext::{ShellExtBridge, ShellExtStopHandle};
 use shortcuts::GlobalShortcutsHandle;
 use std::path::PathBuf;
 use std::sync::{
@@ -207,8 +207,10 @@ impl Shared {
         }
     }
 
-    /// Handle a `GlobalShortcuts` stop/interrupt activation: bump `generation` and notify
-    /// the watched `Agent` without tearing down the ScreenCast/RemoteDesktop Portal session.
+    /// Handle a global stop/interrupt activation (from `GlobalShortcuts` Portal on GNOME 48+ or
+    /// `org.heykalino.Shell::StopRequested` from the GNOME Shell companion extension on GNOME 45–48):
+    /// bump `generation` and notify the watched `Agent` without tearing down the
+    /// ScreenCast/RemoteDesktop Portal session.
     fn on_shortcut_activated(&self) {
         self.generation.fetch_add(1, Ordering::SeqCst);
         if let Some(agent) = self.watched_agent() {
@@ -222,6 +224,7 @@ pub struct WaylandBackend {
     shared: Arc<Shared>,
     pointer: Mutex<(f64, f64)>,
     shortcuts: Mutex<Option<GlobalShortcutsHandle>>,
+    shell_ext_stop: Mutex<Option<ShellExtStopHandle>>,
     shell_ext: Arc<ShellExtBridge>,
     auto_auth: bool,
 }
@@ -234,6 +237,7 @@ impl WaylandBackend {
             shared: Arc::new(Shared::new(None)),
             pointer: Mutex::new((0.0, 0.0)),
             shortcuts: Mutex::new(None),
+            shell_ext_stop: Mutex::new(None),
             shell_ext: Arc::new(ShellExtBridge::new()),
             auto_auth: true,
         };
@@ -248,6 +252,7 @@ impl WaylandBackend {
             shared: Arc::new(Shared::new(None)),
             pointer: Mutex::new((0.0, 0.0)),
             shortcuts: Mutex::new(None),
+            shell_ext_stop: Mutex::new(None),
             shell_ext: Arc::new(ShellExtBridge::unavailable()),
             auto_auth: false,
         }
@@ -260,6 +265,7 @@ impl WaylandBackend {
             shared: Arc::new(Shared::new(Some(token_path))),
             pointer: Mutex::new((0.0, 0.0)),
             shortcuts: Mutex::new(None),
+            shell_ext_stop: Mutex::new(None),
             shell_ext: Arc::new(ShellExtBridge::unavailable()),
             auto_auth: false,
         }
@@ -272,6 +278,7 @@ impl WaylandBackend {
             shared: Arc::new(Shared::new(None)),
             pointer: Mutex::new((0.0, 0.0)),
             shortcuts: Mutex::new(None),
+            shell_ext_stop: Mutex::new(None),
             shell_ext,
             auto_auth: false,
         }
@@ -459,6 +466,15 @@ impl Backend for WaylandBackend {
                     shared.on_shortcut_activated();
                 })));
             }
+            drop(slot);
+
+            let mut ext_slot = self.shell_ext_stop.lock().unwrap();
+            if ext_slot.is_none() {
+                let shared = self.shared.clone();
+                *ext_slot = Some(ShellExtStopHandle::start(Arc::new(move || {
+                    shared.on_shortcut_activated();
+                })));
+            }
         }
     }
 
@@ -548,6 +564,9 @@ impl Drop for WaylandBackend {
     fn drop(&mut self) {
         if let Some(shortcuts) = self.shortcuts.lock().unwrap().take() {
             shortcuts.close();
+        }
+        if let Some(shell_ext_stop) = self.shell_ext_stop.lock().unwrap().take() {
+            shell_ext_stop.close();
         }
         let (capture, session, closed_flag) = {
             let mut s = self.shared.state.lock().unwrap();
